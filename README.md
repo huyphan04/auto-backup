@@ -12,7 +12,8 @@
 | `.env.example` | Configuration for DB + Azure AD + SharePoint + OneDrive |
 | `systemd/auto-backup.service` | Unit that runs `run_backup.sh` as `backup_user` |
 | `systemd/auto-backup.timer` | Triggers the service every 2 hours (`OnCalendar=*-*-* 00/2:00:00`) |
-| `install.sh` | Full installation: creates the user, directories, **log file with correct permissions before the first run**, copies files, and enables the timer |
+| `install.sh` | Full installation: runs the **preflight (dry-run) checks first** and only installs when they all pass; creates the user, directories, **log file with correct permissions before the first run**, copies files, renders the systemd units from the templates, writes `.install-manifest`, and enables the timer. `--dry-run` runs the checks only |
+| `uninstall.sh` | Full removal: stops/disables the timer and removes the systemd units; `--purge` also removes the install directory, log file, and `backup_user` |
 
 ## Entra ID App Registration (Azure AD)
 
@@ -82,17 +83,28 @@ mkdir backup_db
 
 cd /backup_db
 chmod +x install.sh scripts/*.sh
-sudo ./install.sh
+sudo ./install.sh --dry-run   # preflight only — checks everything, changes nothing
+sudo ./install.sh             # preflight runs first; installs only if it passes
 ```
 
-`install.sh` performs these steps:
+`install.sh` runs a **preflight (dry-run) phase first** — the actual install
+only proceeds when every check passes (otherwise it exits before touching
+anything). The checks verify: root, source files (`scripts/`, templates,
+`.env.example`), systemd availability, `python3` + a `requests` fallback
+installer (`pip3`/`apt-get`), `useradd`, `/var/log` writability, the `.env`
+state, and that the unit templates render without leftover placeholders.
+Use `--dry-run` (`-n`) to run just the checks and print what would be done.
+
+After a passing preflight, `install.sh` performs these steps:
 
 1. Creates the `backup_user` system user (no login shell)
 2. Creates `/opt/auto-backup/{scripts,dumps}`
 3. **Creates `/var/log/auto-backup.log` and sets ownership for `backup_user` before the service's first run** — the critical step that avoids the `PermissionError` encountered previously
 4. Copies `.env.example` → `/opt/auto-backup/.env` (only if no `.env` exists yet)
 5. Installs the `requests` Python package
-6. Installs and enables `auto-backup.timer`
+6. Renders `systemd/service.template` and `systemd/timer.template` with the actual values (`__INSTALL_DIR__`, `__SERVICE_USER__`, …) and installs them as `/etc/systemd/system/auto-backup.{service,timer}`
+7. Writes `/opt/auto-backup/.install-manifest` (install dir, backup dir, log file, service user, unit names) — the single source of truth used by `uninstall.sh`
+8. Installs and enables `auto-backup.timer`
 
 ## Post-installation checks
 
@@ -102,6 +114,31 @@ systemctl list-timers auto-backup.timer      # show the next run time
 sudo -u backup_user /opt/auto-backup/scripts/run_backup.sh   # run once manually
 tail -f /var/log/auto-backup.log
 ```
+
+## Uninstalling
+
+```bash
+sudo ./uninstall.sh           # stop + disable the timer, remove the systemd units
+                              # (dumps, .env and the log file are KEPT)
+sudo ./uninstall.sh --purge   # additionally remove the install directory
+                              # (dumps/scripts/.env), the log file, and backup_user
+sudo ./uninstall.sh --purge -y  # skip the confirmation prompt
+```
+
+How it finds what to remove — nothing is hard-coded:
+
+1. `.install-manifest` files under `/opt/*/` (written by `install.sh`), or
+2. if no manifest exists, a scan of `/etc/systemd/system/*.service` for units
+   whose `ExecStart` ends with `scripts/run_backup.sh` — the install dir,
+   service user, and log file are derived from the unit and its `.env`.
+
+Notes:
+
+- Dumps already uploaded to SharePoint/OneDrive are **not** affected.
+- The `requests` Python package is left installed (shared system dependency).
+- Extra instances (e.g. a DEV unit pair) are discovered and removed the same
+  way; a service user shared by several installations is deleted only once.
+- Running it a second time is safe — it reports "nothing to uninstall".
 
 ## Optional second copy to OneDrive
 
