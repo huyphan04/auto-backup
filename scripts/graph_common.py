@@ -1,16 +1,15 @@
 #!/usr/bin/env python3
 """
-Shared Microsoft Graph helpers for the auto-backup uploaders.
+Shared Microsoft Graph helpers for the auto-backup uploaders
+(upload_sharepoint.py, upload_onedrive.py).
 
 Provides:
-  - minimal .env loader (no external deps beyond requests)
-  - Azure AD client-credentials token acquisition
-  - file upload via Microsoft Graph: simple upload for files <= 4 MB,
-    resumable upload session above that (chunks of 5 MiB)
-  - retry with backoff
-  - logging to the shared backup log file
-
-Used by upload_sharepoint.py and upload_onedrive.py.
+  1. Minimal .env loader (no external dependencies beyond requests).
+  2. Azure AD client-credentials token acquisition.
+  3. File upload via Microsoft Graph: simple upload for files <= 4 MB,
+     resumable upload session (5 MiB chunks) above that.
+  4. Retry with linear backoff.
+  5. Logging to the shared backup log file.
 """
 
 import os
@@ -29,7 +28,14 @@ CHUNK_SIZE = 5 * 1024 * 1024             # must be a multiple of 320 KiB
 
 
 def load_env(path: Path) -> None:
-    """Minimal .env loader (no external deps required)."""
+    """Load KEY=VALUE pairs from a .env file into os.environ.
+
+    Steps:
+      1. Return immediately if the file does not exist.
+      2. Parse every non-empty, non-comment line containing "=".
+      3. Store each key with os.environ.setdefault() so that real
+         environment variables take precedence over file values.
+    """
     if not path.exists():
         return
     for line in path.read_text().splitlines():
@@ -44,7 +50,16 @@ load_env(ENV_FILE)
 
 
 def setup_logger(name: str) -> logging.Logger:
-    """Logger writing to the shared backup log file (stdout fallback)."""
+    """Create a logger that writes to the shared backup log file.
+
+    Steps:
+      1. Return the existing logger unchanged if it already has handlers
+         (idempotent for repeated imports).
+      2. Attach a FileHandler for LOG_FILE; fall back to a stdout
+         StreamHandler when the log file is not writable (e.g. running
+         as a dev user without /var/log access).
+      3. Return the configured logger.
+    """
     logger = logging.getLogger(name)
     if logger.handlers:
         return logger
@@ -65,8 +80,18 @@ def setup_logger(name: str) -> logging.Logger:
 
 
 def get_access_token() -> str:
-    """Azure AD client credentials flow; same token works for
-    SharePoint and OneDrive when the app has Files.ReadWrite.All."""
+    """Acquire an Azure AD access token via the client credentials flow.
+
+    The same token works for both SharePoint and OneDrive when the app
+    registration holds the Files.ReadWrite.All application permission.
+
+    Steps:
+      1. Read TENANT_ID, CLIENT_ID and CLIENT_SECRET from the environment.
+      2. POST the client credentials grant to the tenant's OAuth v2.0
+         token endpoint.
+      3. Return the access_token from the response JSON; raise an HTTP
+         error on a non-2xx response.
+    """
     tenant_id = os.environ["TENANT_ID"]
     client_id = os.environ["CLIENT_ID"]
     client_secret = os.environ["CLIENT_SECRET"]
@@ -83,6 +108,13 @@ def get_access_token() -> str:
 
 
 def _upload_small_file(token: str, drive_id: str, remote_path: str, file_path: Path) -> dict:
+    """Upload a file (<= 4 MB) in a single PUT request.
+
+    Steps:
+      1. Build the simple-upload URL for the target drive item path.
+      2. PUT the raw file bytes with Content-Type application/octet-stream.
+      3. Return the driveItem JSON from the response.
+    """
     url = f"{GRAPH_ROOT}/drives/{drive_id}/root:/{remote_path}:/content"
     headers = {
         "Authorization": f"Bearer {token}",
@@ -95,6 +127,15 @@ def _upload_small_file(token: str, drive_id: str, remote_path: str, file_path: P
 
 
 def _upload_large_file(token: str, drive_id: str, remote_path: str, file_path: Path) -> dict:
+    """Upload a file (> 4 MB) through a resumable upload session.
+
+    Steps:
+      1. Create an upload session for the target remote path
+         (conflict behavior: replace) and read back the upload URL.
+      2. Send the file in CHUNK_SIZE (5 MiB) chunks, each PUT carrying a
+         Content-Range header (bytes start-end/total).
+      3. Return the driveItem JSON from the final chunk response.
+    """
     session_url = f"{GRAPH_ROOT}/drives/{drive_id}/root:/{remote_path}:/createUploadSession"
     headers = {"Authorization": f"Bearer {token}"}
     resp = requests.post(
@@ -126,7 +167,18 @@ def _upload_large_file(token: str, drive_id: str, remote_path: str, file_path: P
 
 def upload_file(drive_id: str, remote_path: str, file_path: Path, max_retries: int = 3) -> dict:
     """Upload file_path to the given drive, retrying up to max_retries times.
-    Returns the Graph driveItem JSON of the uploaded file."""
+
+    Steps:
+      1. Acquire a fresh access token on every attempt.
+      2. Select the upload strategy by size: resumable upload session
+         above the 4 MB threshold, simple upload otherwise.
+      3. On a requests error, log a warning and retry with linear
+         backoff (5s * attempt number); re-raise the last error when all
+         attempts fail.
+
+    Returns:
+      The Graph driveItem JSON of the uploaded file.
+    """
     logger = logging.getLogger("graph_upload")
     last_error = None
     for attempt in range(1, max_retries + 1):

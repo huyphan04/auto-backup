@@ -1,23 +1,83 @@
-# Scorex Backup — PostgreSQL → SharePoint / OneDrive (2 giờ/lần)
+# Scorex Backup — PostgreSQL → SharePoint / OneDrive (every 2 hours)
 
-## Thành phần
+## Components
 
-| File | Chức năng |
+| File | Function |
 |---|---|
-| `scripts/backup_postgres.sh` | `pg_dump` + gzip database, lưu vào `dumps/`, dọn file cục bộ cũ hơn `RETENTION_HOURS` |
-| `scripts/graph_common.py` | Thư viện dùng chung Microsoft Graph: lấy token Azure AD, upload (tự chuyển sang upload session nếu file > 4MB), retry |
-| `scripts/upload_sharepoint.py` | Upload file lên SharePoint qua Microsoft Graph |
-| `scripts/upload_onedrive.py` | **(mới)** Upload file lên OneDrive qua Microsoft Graph (business hoặc personal) |
-| `scripts/run_backup.sh` | Gọi lần lượt: dump → upload SharePoint → (tuỳ chọn) upload OneDrive, ghi log |
-| `.env.example` | Cấu hình DB + Azure AD + SharePoint + OneDrive |
-| `systemd/auto-backup.service` | Unit chạy `run_backup.sh` với user `backup_user` |
-| `systemd/auto-backup.timer` | Kích hoạt service mỗi 2 giờ (`OnCalendar=*-*-* 00/2:00:00`) |
-| `install.sh` | Cài đặt toàn bộ: tạo user, thư mục, **file log với quyền đúng trước khi chạy lần đầu**, copy file, bật timer |
+| `scripts/backup_postgres.sh` | Runs `pg_dump` + gzip on the database, stores the dump in `dumps/`, and prunes local files older than `RETENTION_HOURS` |
+| `scripts/graph_common.py` | Shared Microsoft Graph helpers: Azure AD token acquisition, upload (switches to an upload session for files > 4 MB), retry with backoff |
+| `scripts/upload_sharepoint.py` | Uploads a file to SharePoint via the Microsoft Graph API |
+| `scripts/upload_onedrive.py` | **(new)** Uploads a file to OneDrive via the Microsoft Graph API (business or personal) |
+| `scripts/run_backup.sh` | Orchestrator: dump → upload to SharePoint → (optional) upload to OneDrive, with logging |
+| `.env.example` | Configuration for DB + Azure AD + SharePoint + OneDrive |
+| `systemd/auto-backup.service` | Unit that runs `run_backup.sh` as `backup_user` |
+| `systemd/auto-backup.timer` | Triggers the service every 2 hours (`OnCalendar=*-*-* 00/2:00:00`) |
+| `install.sh` | Full installation: creates the user, directories, **log file with correct permissions before the first run**, copies files, and enables the timer |
 
-## Cài đặt trên VPS (local_auto)
+## Entra ID App Registration (Azure AD)
+
+The backup jobs authenticate with the **client credentials flow** (daemon app):
+no interactive user sign-in, so the token can be acquired unattended from the
+VPS. One registration covers **both SharePoint and OneDrive** — the same app,
+the same token.
+
+### Step 1: Create the app registration
+
+1. Open the **Microsoft Entra admin center** (<https://entra.microsoft.com>)
+   → **Identity** → **Applications** → **App registrations** → **New registration**.
+2. **Name**: e.g. `auto-backup-scorex`.
+3. **Supported account types**: *Accounts in this organizational directory
+   only (Single tenant)*.
+4. **Redirect URI**: **leave it empty** — a Redirect URI is not required for
+   the client credentials flow. It only applies to interactive (authorization
+   code) flows: web apps, mobile/desktop clients, or tools such as PowerShell
+   sign-in. Add one later only if you ever switch to an interactive flow.
+5. Click **Register**, then on the **Overview** page note down:
+   - **Application (client) ID** → `CLIENT_ID`
+   - **Directory (tenant) ID** → `TENANT_ID`
+
+### Step 2: Create a client secret
+
+1. Open **Certificates & secrets** → **Client secrets** → **New client secret**.
+2. Set a description (e.g. `auto-backup`) and an expiration (12 or 24 months).
+3. Copy the **Value** immediately (not the Secret ID) → `CLIENT_SECRET`.
+   The value is only displayed once; if lost, create a new secret.
+
+### Step 3: Grant API permissions
+
+1. Open **API permissions** → **+ Add a permission** → **Microsoft Graph**
+   → **API permissions** (not "Microsoft Graph PowerShell" client libraries).
+2. Choose the **Application permissions** tab (not Delegated — there is no
+   signed-in user) and select **`Files.ReadWrite.All`**.
+3. Click **+ Add a permission**.
+4. **Grant admin consent**: click *Grant admin consent for <tenant>* so the
+   status column shows *Granted* for the whole tenant. Without admin consent
+   the token request still succeeds, but every Graph call returns
+   `403 Forbidden`.
+
+### Step 4: Map the values into `.env`
+
+| `.env` variable  | Entra ID portal source                |
+|------------------|---------------------------------------|
+| `TENANT_ID`      | Overview → *Directory (tenant) ID*    |
+| `CLIENT_ID`      | Overview → *Application (client) ID*  |
+| `CLIENT_SECRET`  | Certificates & secrets → secret *Value* |
+
+> **Notes**
+> - `Files.ReadWrite.All` (application) grants read/write access to **all
+>   drive items in the tenant**, so the same registration works for the
+>   SharePoint document library and any user's OneDrive without extra
+>   permissions.
+> - A **Redirect URI is only needed** if the registration also serves an
+>   interactive flow (e.g. someone signs in via a browser). The backup scripts
+>   never redirect, so leave *Redirect URI* blank on registration.
+> - Rotate the client secret before its expiration date, then update
+>   `CLIENT_SECRET` in `/opt/auto-backup/.env` (see Security notes).
+
+## Installation on the VPS (local_auto)
 
 ```bash
-# copy thư mục này lên VPS, ví dụ qua scp
+# copy this directory to the VPS, e.g. via scp
 mkdir backup_db
 
 cd /backup_db
@@ -25,71 +85,82 @@ chmod +x install.sh scripts/*.sh
 sudo ./install.sh
 ```
 
-Script `install.sh` sẽ:
-1. Tạo user hệ thống `backup_user` (không có quyền login shell)
-2. Tạo `/opt/auto-backup/{scripts,dumps}`
-3. **Tạo `/var/log/auto-backup.log` và set quyền cho `backup_user` trước khi service chạy lần đầu** — đây là bước quan trọng để tránh lỗi `PermissionError` đã gặp trước đó
-4. Copy `.env.example` → `/opt/auto-backup/.env` (nếu chưa có `.env` sẵn)
-5. Cài `requests` cho Python
-6. Cài và bật `auto-backup.timer`
+`install.sh` performs these steps:
 
-## Kiểm tra sau khi cài
+1. Creates the `backup_user` system user (no login shell)
+2. Creates `/opt/auto-backup/{scripts,dumps}`
+3. **Creates `/var/log/auto-backup.log` and sets ownership for `backup_user` before the service's first run** — the critical step that avoids the `PermissionError` encountered previously
+4. Copies `.env.example` → `/opt/auto-backup/.env` (only if no `.env` exists yet)
+5. Installs the `requests` Python package
+6. Installs and enables `auto-backup.timer`
+
+## Post-installation checks
 
 ```bash
 systemctl status auto-backup.timer
-systemctl list-timers auto-backup.timer      # xem lần chạy kế tiếp
-sudo -u backup_user /opt/auto-backup/scripts/run_backup.sh   # chạy thử ngay
+systemctl list-timers auto-backup.timer      # show the next run time
+sudo -u backup_user /opt/auto-backup/scripts/run_backup.sh   # run once manually
 tail -f /var/log/auto-backup.log
 ```
 
-## Sao lưu thêm sang OneDrive (tùy chọn)
+## Optional second copy to OneDrive
 
-Mỗi lần backup chạy, file dump sẽ được upload lên SharePoint (bước chính),
-và nếu bật `ONEDRIVE_ENABLED=true` thì upload thêm một bản sao lên **OneDrive
-for Business của một user trong tenant Microsoft 365**.
-Dùng **cùng một Azure AD App Registration** với SharePoint — chỉ cần app có
-quyền application `Files.ReadWrite.All` (đã có sẵn nếu SharePoint upload hoạt động).
+On every backup run, the dump is uploaded to SharePoint (primary target), and
+if `ONEDRIVE_ENABLED=true` an additional copy is uploaded to the **OneDrive
+for Business of a user in the Microsoft 365 tenant**.
+It uses **the same Azure AD App Registration** as SharePoint (see the
+[Entra ID App Registration](#entra-id-app-registration-azure-ad) section) —
+the app only needs the `Files.ReadWrite.All` application permission (already
+granted if the SharePoint upload works).
 
-Cấu hình trong `/opt/auto-backup/.env`:
+Configuration in `/opt/auto-backup/.env`:
 
 ```
 ONEDRIVE_ENABLED=true
-# Email/UPN của user sở hữu OneDrive trong tenant
+# Email/UPN of the user who owns the OneDrive in the tenant
 ONEDRIVE_USER=backup@comvn.com
-# Thư mục con trên OneDrive, tự tạo nếu chưa có
+# Target folder on OneDrive (created automatically if it does not exist)
 ONEDRIVE_FOLDER=AutoBackup
 ```
 
-Cách xác định drive:
+Drive resolution order:
 
-1. `ONEDRIVE_DRIVE_ID` được set → dùng thẳng drive đó (bỏ qua bước tìm)
-2. Otherwise → `GET /users/{ONEDRIVE_USER}/drive` (OneDrive của user trong tenant)
+1. `ONEDRIVE_DRIVE_ID` is set → use that drive directly (skips the lookup)
+2. Otherwise → `GET /users/{ONEDRIVE_USER}/drive` (the user's OneDrive in the tenant)
 
-Test độc lập một file bất kỳ:
+Test with any single file:
 
 ```bash
 sudo -u backup_user python3 /opt/auto-backup/scripts/upload_onedrive.py /opt/auto-backup/dumps/<file>.sql.gz
 ```
 
-**Lưu ý hành vi khi lỗi:** upload OneDrive fail **không** làm fail cả cycle
-(chỉ ghi `WARNING` vào log) vì bản sao SharePoint là bản chính, và file dump
-vẫn được giữ cục bộ trong `RETENTION_HOURS` để retry.
+**Failure behavior:** a failed OneDrive upload does **not** fail the whole
+cycle (it only logs a `WARNING`), because the SharePoint copy is the primary
+one, and the dump remains locally for `RETENTION_HOURS` to allow a retry.
 
-> User sở hữu OneDrive phải là **licensed user** trong tenant (có OneDrive
-> for Business). Nếu call `/users/{email}/drive` trả lỗi, kiểm tra user đã
-> đăng nhập OneDrive lần đầu chưa, hoặc lấy drive id sẵn bằng Graph Explorer
-> (`GET https://graph.microsoft.com/v1.0/users('{email}')/drive`) rồi set
-> `ONEDRIVE_DRIVE_ID`.
+> The OneDrive owner must be a **licensed user** in the tenant (with OneDrive
+> for Business). If the `/users/{email}/drive` call returns an error, check
+> whether the user has signed into OneDrive at least once, or fetch the drive
+> id via Graph Explorer
+> (`GET https://graph.microsoft.com/v1.0/users('{email}')/drive`) and set
+> `ONEDRIVE_DRIVE_ID` explicitly.
 
-## Đổi sang môi trường DEV
+## Switching to a DEV environment
 
-Nếu cần một job backup riêng cho DEV, tạo thêm 1 bộ `.env` với:
+If you need a separate backup job for DEV, create an additional `.env` with:
+
 ```
 SHAREPOINT_FOLDER=<Folder_backup_sharepoint)
-POSTGRES_DATABASE=<tên db>
+POSTGRES_DATABASE=<db name>
 ```
-và một cặp service/timer riêng (đổi tên, đổi `ExecStart` trỏ tới thư mục cấu hình DEV).
 
-## Lưu ý bảo mật
+and a dedicated service/timer pair (rename them and point `ExecStart` to the
+DEV configuration directory).
 
-Các thông tin nhạy cảm (mật khẩu DB, Client Secret Azure AD, mật khẩu SSH/SharePoint) đã được dán trực tiếp vào cấu hình `.env` để tiện triển khai. Vì các giá trị này đã xuất hiện trong hội thoại, bạn nên cân nhắc xoay vòng (rotate) Client Secret và các mật khẩu liên quan sau khi triển khai xong, và giữ file `.env` ở quyền `600` (script đã tự set).
+## Security notes
+
+The sensitive values (DB password, Azure AD client secret, SSH/SharePoint
+passwords) are pasted directly into the `.env` file for deployment
+convenience. Since these values have appeared in conversations, consider
+rotating the client secret and related passwords after deployment, and keep
+`.env` at mode `600` (the install script sets this automatically).

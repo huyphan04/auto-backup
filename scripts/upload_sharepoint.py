@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """
-Upload a single file to a SharePoint document library via Microsoft Graph API,
-authenticating with an Azure AD App Registration (client credentials flow).
+Upload a single file to a SharePoint document library via the Microsoft
+Graph API, authenticating with an Azure AD App Registration (client
+credentials flow).
 
-Upload logic (simple/chunked, retry) lives in graph_common.py.
+Upload logic (simple/chunked upload, retry with backoff) lives in
+graph_common.py.
 
 Usage:
     upload_sharepoint.py <path-to-file>
@@ -25,6 +27,13 @@ TARGET_FOLDER = os.environ.get("SHAREPOINT_FOLDER", "HDBANK/PRD")
 
 
 def get_drive_id(token: str) -> str:
+    """Resolve the default document library drive id of the configured site.
+
+    Steps:
+      1. GET the site by hostname:path (e.g. CONTOSO.sharepoint.com:/sites/X)
+         and read its site id.
+      2. GET the site's default drive and return its drive id.
+    """
     headers = {"Authorization": f"Bearer {token}"}
     site_url = f"{GRAPH_ROOT}/sites/{SHAREPOINT_HOSTNAME}:{SITE_PATH}"
     resp = requests.get(site_url, headers=headers, timeout=30)
@@ -38,6 +47,16 @@ def get_drive_id(token: str) -> str:
 
 
 def main() -> None:
+    """Entry point: upload one file to the configured SharePoint folder.
+
+    Steps:
+      1. Validate the CLI argument and that the source file exists.
+      2. Build the remote path as <SHAREPOINT_FOLDER>/<file name>.
+      3. Acquire an access token and resolve the target drive id.
+      4. Upload via graph_common.upload_file() (size-based strategy
+         selection and retry are handled there).
+      5. Print the file's webUrl on success; log and exit 1 on failure.
+    """
     if len(sys.argv) != 2:
         print("Usage: upload_sharepoint.py <path-to-file>", file=sys.stderr)
         sys.exit(1)
