@@ -1,4 +1,4 @@
-# Scorex Backup — PostgreSQL → SharePoint / OneDrive (every 4 hours)
+# Backup — PostgreSQL → SharePoint / OneDrive (every 4 hours)
 
 > Current deployment (backup server): OneDrive-only target, set in
 > `/opt/auto-backup/.env` (`SHAREPOINT_ENABLED=false`, `ONEDRIVE_ENABLED=true`,
