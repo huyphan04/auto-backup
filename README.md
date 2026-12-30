@@ -1,328 +1,187 @@
-# Backup — PostgreSQL → SharePoint / OneDrive (every 4 hours)
+# auto-backup
 
-> Current deployment (backup server): OneDrive-only target, set in
-> `/opt/auto-backup/.env` (`SHAREPOINT_ENABLED=false`, `ONEDRIVE_ENABLED=true`,
-> `ONEDRIVE_USER` + `ONEDRIVE_FOLDER` point at the tenant user's OneDrive).
+Single Go binary that runs on a Linux VPS via systemd every 4 hours, syncs per-project config from a Google Sheet, dumps enabled sources (PostgreSQL, MySQL/MariaDB, MongoDB, nginx), uploads archives to SharePoint and/or OneDrive via Microsoft Graph, and sends a completion summary notification via Discord and/or Telegram.
 
-## Components
+## Prerequisites (on the VPS)
 
-| File | Function |
+- Linux with `systemd` (`systemctl`, `useradd`)
+- Only the client CLI for each database you enable:
+  - PostgreSQL: `pg_dump` (`postgresql-client`)
+  - MySQL / MariaDB: `mysqldump` or `mariadb-dump`
+  - MongoDB: `mongodump` (`mongodb-database-tools`)
+  - nginx: no external tool required (built-in tar+gzip)
+
+## Templates (initial setup)
+
+All copy-paste setup files:
+
+| File | Where to copy/paste |
 |---|---|
-| `scripts/backup_postgres.sh` | Runs `pg_dump` + gzip on the database, stores the dump in `dumps/` named `<BACKUP_PROJECT_NAME>_<hhmmAM/PM>_<dd>_<mm>_<yyyy>.sql.gz`, and prunes local files older than `RETENTION_HOURS` |
-| `scripts/graph_common.py` | Shared Microsoft Graph helpers: Azure AD token acquisition, upload (switches to an upload session for files > 4 MB), retry with backoff |
-| `scripts/upload_sharepoint.py` | Uploads a file to SharePoint via the Microsoft Graph API |
-| `scripts/upload_onedrive.py` | **(new)** Uploads a file to OneDrive via the Microsoft Graph API (business or personal) |
-| `scripts/sync_env.py` | Syncs all project config from the configured Google Sheet tab into `.env.cache` (runs automatically on every backup cycle, keeping `.env` minimal) |
-| `google-apps-script/Code.gs` | Google Apps Script Web App deployed inside the config Google Sheet (1 tab = 1 project, `KEY \| VALUE`) |
-| `google-apps-script/sheet-template.env` | Reference template of all `KEY=VALUE` variables to put on each Google Sheet tab |
-| `scripts/run_backup.sh` | Orchestrator: dump → upload to the configured target(s) (SharePoint and/or OneDrive), with logging |
-| `.env.example` | Configuration for DB + Azure AD + SharePoint + OneDrive |
-| `systemd/auto-backup.service` | Unit that runs `run_backup.sh` as `backup_user` |
-| `systemd/auto-backup.timer` | Triggers the service every 4 hours (`OnCalendar=*-*-* 00/4:00:00`) |
-| `install.sh` | Full installation: runs the **preflight (dry-run) checks first** and only installs when they all pass; creates the user, directories, **log file with correct permissions before the first run**, copies files, renders the systemd units from the templates, writes `.install-manifest`, and enables the timer. `--dry-run` runs the checks only |
-| `uninstall.sh` | Full removal: stops/disables the timer and removes the systemd units; `--purge` also removes the install directory, log file, and `backup_user` |
+| [templates/Code.gs](templates/Code.gs) | Google Sheet → **Extensions → Apps Script** (`Code.gs`), includes the server tab generator menu |
+| [.env.example](.env.example) | `/opt/auto-backup/.env` on the VPS (4 bootstrap keys only) |
 
-## Backup file name
+## Step 1: Set up the Google Sheet
 
-Each dump is named `<BACKUP_PROJECT_NAME>_<hhmmAM/PM>_<dd>_<mm>_<yyyy>.sql.gz`
-— the project name is synced from Google Sheet (or set directly in
-`/opt/auto-backup/.env`), and the backup time is appended automatically:
-
-```
-BACKUP_PROJECT_NAME=scorex
-→ scorex_0800AM_30_12_2026.sql.gz   (8:00 AM, 30 Dec 2026)
-```
-
-- Fallback order when `BACKUP_PROJECT_NAME` is empty or unset: legacy
-  `BACKUP_FILE_NAME` → `POSTGRES_DATABASE`.
-- Characters outside `A-Z a-z 0-9 . _ -` (spaces, `/`, …) are replaced with
-  `_`, so the name is always safe as a filename and in Microsoft Graph
-  upload URLs.
-- Two runs within the same minute with the same name overwrite each other
-  (the timer runs every 4 hours, so this only matters for manual runs).
-
-## Google Sheet Sync (Multi-project `.env`)
-
-All project configuration (PostgreSQL, `PG_DUMP_BIN`, paths, `BACKUP_PROJECT_NAME`,
-Azure AD, SharePoint, OneDrive) lives in a **Google Sheet** — the server's
-`/opt/auto-backup/.env` only keeps 4 bootstrap keys:
-
-```dotenv
-GSHEET_SYNC_URL=https://script.google.com/macros/s/<DEPLOYMENT_ID>/exec
-GSHEET_CLIENT_ID=vps-scorex-prod
-GSHEET_SYNC_TOKEN=<your-client-token>
-GSHEET_WORKSHEET=scorex
-```
-
-- **Why `Who has access: Anyone` + `_access` allowlist**: on personal Gmail
-  (`@gmail.com`), Google revokes OAuth2 user refresh tokens after 7 days in
-  Testing mode, which breaks unattended VPS sync. So the Web App keeps
-  `Who has access: Anyone` at Google's transport layer, while `Code.gs`
-  enforces strict per-client access control from a system tab named `_access`:
-  - **Fail-closed by default**: only a `client_id` whose `status` is exactly
-    `approved` and whose token matches `token_hash` (`sha256:<hex>`) can call
-    the API.
-  - **Instant revocation**: change `status` from `approved` to `revoked` (or
-    delete the row) in the Sheet — the VPS is blocked immediately with no
-    redeploy required.
-  - **Per-project scoping**: `allowed_projects` limits each client to specific
-    tab names (comma-separated, e.g. `scorex,billing`, or `*` for all non-`_`
-    tabs). System tabs starting with `_` (such as `_access`) are never exposed.
-  - **Audit trail**: `last_used_at` (ISO-8601 UTC) is updated automatically on
-    every authorized request.
-- **`_access` tab columns**:
-  `client_id | token_hash | allowed_projects | status | last_used_at | note`
-- **Sheet layout**: each **worksheet tab** is one project (tab name = project
-  name, e.g. `scorex`), with two columns: **Column A = `KEY`**,
-  **Column B = `VALUE`**. Copy the list of keys from
-  [google-apps-script/sheet-template.env](google-apps-script/sheet-template.env).
-- **If `BACKUP_PROJECT_NAME` is omitted** in a tab, `sync_env.py` automatically
-  sets `BACKUP_PROJECT_NAME=<tab name>`.
-- **Runtime sync & offline fallback**: every time `run_backup.sh` runs, it
-  automatically pulls the latest config from `GSHEET_WORKSHEET` into
-  `/opt/auto-backup/.env.cache` (mode `600`). `/opt/auto-backup/.env` is never
-  overwritten. If the Google Sheet API is unreachable, `run_backup.sh` logs a
-  `WARNING` and falls back to the last `.env.cache`.
-
-### Step 1: Deploy the Apps Script Web App
+All project config (database credentials, nginx paths, Azure AD, SharePoint/OneDrive targets, retention) lives in Google Sheet — the VPS only stores 4 bootstrap keys.
 
 1. Open your Google Sheet → **Extensions** → **Apps Script**.
-2. Paste [google-apps-script/Code.gs](google-apps-script/Code.gs) into `Code.gs` and save.
-3. Run `initAccessSheet()` once in Apps Script (or reload the Sheet →
-   **Auto-Backup → Init `_access` tab**) to create the `_access` tab with
-   headers and status dropdown validation (`approved`, `pending`, `revoked`).
-4. Click **Deploy** → **New deployment** (or **Manage deployments → Edit →
-   New version**) → **Web app**:
-   - **Execute as**: *Me*
-   - **Who has access**: *Anyone* (required for unattended VPS requests; access
-     is enforced by the `_access` tab)
-5. Remove the legacy `SYNC_API_TOKEN` from **Project Settings → Script
-   Properties** if it exists.
-6. Copy the Web App URL.
+2. Paste [templates/Code.gs](templates/Code.gs) into `Code.gs` and save.
+3. Run `initAccessSheet()` once in Apps Script (or reload the Sheet → **Auto-Backup → Init `_access` tab**) to create the `_access` tab (`client_id | token_hash | allowed_projects | status | last_used_at | note`).
+4. Click **Deploy → New deployment** (type: **Web app**):
+   - **Execute as**: `Me`
+   - **Who has access**: `Anyone` *(required for unattended VPS access; authentication is enforced by `_access`)*
+   - Copy the Web App URL (`GSHEET_SYNC_URL`).
+5. Create one worksheet tab per server (tab name = project/server name, e.g. `vps-app-prod`):
+   - Reload the Sheet → **Auto-Backup → Tạo tab server mới**, enter the server tab name.
+   - The script creates `KEY | VALUE | MÔ TẢ` with default values, `SERVER_NAME`/`SERVER_IP` fields (used in Discord/Telegram notifications; `SERVER_IP` auto-detects the VPS interface IP if left blank), checkboxes for flags, and `NGINX_ENABLED` pre-checked (SSL is always excluded; uncheck if the server has no nginx).
+   - Tick the DB checkbox(es) to back up, fill the yellow input cells (cells turn red when their group is enabled and still empty).
+   - For existing tabs after template updates, run **Auto-Backup → Bổ sung biến còn thiếu vào tab hiện tại** (never overwrites existing values).
+6. Generate a client token (no `.env` or network needed):
+   ```bash
+   # On Linux with the built binary:
+   ./auto-backup sync --generate-token --client-id vps-app-prod
 
-### Step 2: Generate a per-client token and approve it in `_access`
+   # Or from source on any OS:
+   go run . sync --generate-token --client-id vps-app-prod
+   ```
+7. Add a row to the `_access` tab:
+   - `client_id`: `vps-app-prod`
+   - `token_hash`: printed `sha256:<hex>`
+   - `allowed_projects`: `project-a` (comma-separated tabs, or `*` for all non-`_` tabs)
+   - `status`: `approved` *(change to `revoked` or delete the row to block immediately)*
 
-Run locally (no `.env` or network required):
+## Step 2: Set up Microsoft Entra ID (SharePoint / OneDrive)
 
-```bash
-python3 scripts/sync_env.py --generate-token --client-id vps-scorex-prod
-```
+One app registration covers both SharePoint and OneDrive using the client credentials flow.
 
-1. Copy the printed `token_hash` (`sha256:...`) into a new row in the `_access`
-   tab with:
-   - `client_id`: `vps-scorex-prod`
-   - `token_hash`: `sha256:<generated-hex>`
-   - `allowed_projects`: `scorex` (or comma-separated tabs, or `*`)
-   - `status`: `approved` (set to `pending` or `revoked` to block access)
-2. To revoke a VPS later, change its `status` to `revoked` (or delete the row).
+1. **Microsoft Entra admin center** (`https://entra.microsoft.com`) → **Identity → Applications → App registrations → New registration**:
+   - **Name**: e.g. `auto-backup`
+   - **Supported account types**: *Accounts in this organizational directory only (Single tenant)*
+   - **Redirect URI**: leave empty
+   - Note down **Directory (tenant) ID** (`TENANT_ID`) and **Application (client) ID** (`CLIENT_ID`).
+2. **Certificates & secrets → Client secrets → New client secret**:
+   - Copy the secret **Value** immediately (`CLIENT_SECRET`).
+3. **API permissions → Add a permission → Microsoft Graph → Application permissions**:
+   - Select **`Files.ReadWrite.All`** → **Add permissions**.
+   - Click **Grant admin consent for \<tenant\>** (without this, Graph returns `403 Forbidden`).
+4. Fill these keys in your Google Sheet project tab:
+   - Required: `TENANT_ID`, `CLIENT_ID`, `CLIENT_SECRET`
+   - SharePoint (enabled by default): `SHAREPOINT_ENABLED=true`, `SHAREPOINT_HOSTNAME`, `SHAREPOINT_SITE_PATH`, `SHAREPOINT_FOLDER`
+   - OneDrive (optional): `ONEDRIVE_ENABLED=true`, `ONEDRIVE_USER` (licensed tenant user UPN/email, or explicit `ONEDRIVE_DRIVE_ID`), `ONEDRIVE_FOLDER`
 
-### Step 3: Configure the 4 bootstrap keys on the VPS
+## Step 3: Build and install on the VPS
 
-Put only these 4 lines in `/opt/auto-backup/.env`:
+1. Build the Linux binary (skip if using the prebuilt `auto-backup`):
+   ```bash
+   make build
+   ```
+2. Copy `auto-backup` and `.env.example` to the VPS, then run preflight and install:
+   ```bash
+   chmod +x auto-backup
+   sudo ./auto-backup install --dry-run   # check only, makes no changes
+   sudo ./auto-backup install             # creates user, dirs, log, units, and enables timer
+   ```
+   `install` creates:
+   - system user `backup_user`
+   - `/opt/auto-backup/{auto-backup,dumps,.env,.install-manifest}`
+   - `/var/log/auto-backup.log`
+   - `/etc/systemd/system/auto-backup.{service,timer}` (runs every 4 hours)
+3. Edit `/opt/auto-backup/.env` (keep mode `600`, copied from [.env.example](.env.example)) with only these 4 bootstrap keys:
+   ```dotenv
+   GSHEET_SYNC_URL=https://script.google.com/macros/s/<DEPLOYMENT_ID>/exec
+   GSHEET_CLIENT_ID=vps-app-prod
+   GSHEET_SYNC_TOKEN=<generated-token>
+   GSHEET_WORKSHEET=project-a
+   ```
+   > Any `POSTGRES_*`, `PG_*`, `MYSQL_*`, `MONGO_*`, `NGINX_*`, `BACKUP_PROJECT_NAME`, or `BACKUP_FILE_NAME` key put in local `.env` is ignored with a `WARNING`. Put them in the Google Sheet tab.
 
-```dotenv
-GSHEET_SYNC_URL=https://script.google.com/macros/s/<DEPLOYMENT_ID>/exec
-GSHEET_CLIENT_ID=vps-scorex-prod
-GSHEET_SYNC_TOKEN=<generated-token>
-GSHEET_WORKSHEET=scorex
-```
-
-### Step 4: Test `sync_env.py`
-
-```bash
-# List all project tabs available in the Google Sheet
-sudo -u backup_user python3 /opt/auto-backup/scripts/sync_env.py --list
-
-# Preview masked diff against .env.cache without changing any file
-sudo -u backup_user python3 /opt/auto-backup/scripts/sync_env.py --dry-run
-
-# Manually refresh /opt/auto-backup/.env.cache (mode 600)
-sudo -u backup_user python3 /opt/auto-backup/scripts/sync_env.py
-```
-
-## Entra ID App Registration (Azure AD)
-
-The backup jobs authenticate with the **client credentials flow** (daemon app):
-no interactive user sign-in, so the token can be acquired unattended from the
-VPS. One registration covers **both SharePoint and OneDrive** — the same app,
-the same token.
-
-### Step 1: Create the app registration
-
-1. Open the **Microsoft Entra admin center** (<https://entra.microsoft.com>)
-   → **Identity** → **Applications** → **App registrations** → **New registration**.
-2. **Name**: e.g. `auto-backup-scorex`.
-3. **Supported account types**: *Accounts in this organizational directory
-   only (Single tenant)*.
-4. **Redirect URI**: **leave it empty** — a Redirect URI is not required for
-   the client credentials flow. It only applies to interactive (authorization
-   code) flows: web apps, mobile/desktop clients, or tools such as PowerShell
-   sign-in. Add one later only if you ever switch to an interactive flow.
-5. Click **Register**, then on the **Overview** page note down:
-   - **Application (client) ID** → `CLIENT_ID`
-   - **Directory (tenant) ID** → `TENANT_ID`
-
-### Step 2: Create a client secret
-
-1. Open **Certificates & secrets** → **Client secrets** → **New client secret**.
-2. Set a description (e.g. `auto-backup`) and an expiration (12 or 24 months).
-3. Copy the **Value** immediately (not the Secret ID) → `CLIENT_SECRET`.
-   The value is only displayed once; if lost, create a new secret.
-
-### Step 3: Grant API permissions
-
-1. Open **API permissions** → **+ Add a permission** → **Microsoft Graph**
-   → **API permissions** (not "Microsoft Graph PowerShell" client libraries).
-2. Choose the **Application permissions** tab (not Delegated — there is no
-   signed-in user) and select **`Files.ReadWrite.All`**.
-3. Click **+ Add a permission**.
-4. **Grant admin consent**: click *Grant admin consent for <tenant>* so the
-   status column shows *Granted* for the whole tenant. Without admin consent
-   the token request still succeeds, but every Graph call returns
-   `403 Forbidden`.
-
-### Step 4: Map the values into `.env`
-
-| `.env` variable  | Entra ID portal source                |
-|------------------|---------------------------------------|
-| `TENANT_ID`      | Overview → *Directory (tenant) ID*    |
-| `CLIENT_ID`      | Overview → *Application (client) ID*  |
-| `CLIENT_SECRET`  | Certificates & secrets → secret *Value* |
-
-> **Notes**
-> - `Files.ReadWrite.All` (application) grants read/write access to **all
->   drive items in the tenant**, so the same registration works for the
->   SharePoint document library and any user's OneDrive without extra
->   permissions.
-> - A **Redirect URI is only needed** if the registration also serves an
->   interactive flow (e.g. someone signs in via a browser). The backup scripts
->   never redirect, so leave *Redirect URI* blank on registration.
-> - Rotate the client secret before its expiration date, then update
->   `CLIENT_SECRET` in `/opt/auto-backup/.env` (see Security notes).
-
-## Installation on the VPS (local_auto)
+## Step 4: Verify
 
 ```bash
-# copy this directory to the VPS, e.g. via scp
-mkdir backup_db
+# 1. Test Google Sheet sync
+sudo -u backup_user /opt/auto-backup/auto-backup sync --list
+sudo -u backup_user /opt/auto-backup/auto-backup sync --dry-run
+sudo -u backup_user /opt/auto-backup/auto-backup sync
 
-cd /backup_db
-chmod +x install.sh scripts/*.sh
-sudo ./install.sh --dry-run   # preflight only — checks everything, changes nothing
-sudo ./install.sh             # preflight runs first; installs only if it passes
-```
+# 2. Test Discord / Telegram notifications (if enabled in the Sheet)
+sudo -u backup_user /opt/auto-backup/auto-backup test-notify
 
-`install.sh` runs a **preflight (dry-run) phase first** — the actual install
-only proceeds when every check passes (otherwise it exits before touching
-anything). The checks verify: root, source files (`scripts/`, templates,
-`.env.example`), systemd availability, `python3` + a `requests` fallback
-installer (`pip3`/`apt-get`), `useradd`, `/var/log` writability, the `.env`
-state, and that the unit templates render without leftover placeholders.
-Use `--dry-run` (`-n`) to run just the checks and print what would be done.
+# 3. Run one backup cycle manually
+sudo -u backup_user /opt/auto-backup/auto-backup run
 
-After a passing preflight, `install.sh` performs these steps:
-
-1. Creates the `backup_user` system user (no login shell)
-2. Creates `/opt/auto-backup/{scripts,dumps}`
-3. **Creates `/var/log/auto-backup.log` and sets ownership for `backup_user` before the service's first run** — the critical step that avoids the `PermissionError` encountered previously
-4. Copies `.env.example` → `/opt/auto-backup/.env` (only if no `.env` exists yet)
-5. Installs the `requests` Python package
-6. Renders `systemd/service.template` and `systemd/timer.template` with the actual values (`__INSTALL_DIR__`, `__SERVICE_USER__`, …) and installs them as `/etc/systemd/system/auto-backup.{service,timer}`
-7. Writes `/opt/auto-backup/.install-manifest` (install dir, backup dir, log file, service user, unit names) — the single source of truth used by `uninstall.sh`
-8. Installs and enables `auto-backup.timer`
-
-## Post-installation checks
-
-```bash
+# 4. Check timer and logs
 systemctl status auto-backup.timer
-systemctl list-timers auto-backup.timer      # show the next run time
-sudo -u backup_user /opt/auto-backup/scripts/run_backup.sh   # run once manually
+systemctl list-timers auto-backup.timer
 tail -f /var/log/auto-backup.log
 ```
 
-## Uninstalling
+## Configuration reference (Google Sheet tab)
+
+### Backup sources
+
+| Source | Enable flag | Key settings | Archive pattern |
+|---|---|---|---|
+| PostgreSQL | `POSTGRES_ENABLED` (default: `true` if `POSTGRES_DATABASE` is set) | `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASS`, `POSTGRES_DATABASE`, `PG_DUMP_BIN` | `<base>_<hhmmAM/PM>_<dd>_<mm>_<yyyy>.sql.gz` |
+| MySQL / MariaDB | `MYSQL_ENABLED=true` | `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASS`, `MYSQL_DATABASE`, `MYSQL_DUMP_BIN` | `<base>_mysql_<hhmmAM/PM>_<dd>_<mm>_<yyyy>.sql.gz` |
+| MongoDB | `MONGO_ENABLED=true` | `MONGO_URI` or `MONGO_HOST`/`MONGO_PORT`/`MONGO_USER`/`MONGO_PASS`/`MONGO_AUTH_DB`, `MONGO_DATABASE` (empty = all DBs), `MONGO_DUMP_BIN` | `<base>_mongo_<hhmmAM/PM>_<dd>_<mm>_<yyyy>.archive.gz` |
+| nginx | `NGINX_ENABLED=true` | `NGINX_CONFIG_DIR` (default `/etc/nginx`), `NGINX_EXCLUDE` (optional comma-separated globs) | `<base>_nginx_<hhmmAM/PM>_<dd>_<mm>_<yyyy>.tar.gz` |
+
+- **Base name fallback**: `BACKUP_PROJECT_NAME` (defaults to the worksheet tab name during `sync`) → `BACKUP_FILE_NAME` → `POSTGRES_DATABASE` → `MYSQL_DATABASE` → `MONGO_DATABASE` → `backup`. Unsafe characters are replaced with `_`.
+- **nginx SSL exclusion**: dirs named `ssl`, `certs`, `private`, `letsencrypt` and files/symlinks ending in `.key`, `.pem`, `.crt`, `.cer`, `.csr`, `.p12`, `.pfx`, `.der`, `.jks` are always skipped. Unreadable non-SSL files log a `WARNING` and are skipped.
+- **Credentials safety**: MySQL uses a temp `--defaults-extra-file` (`600`) and MongoDB uses a temp `--config` YAML (`600`), both deleted after the dump.
+- **Retention**: `RETENTION_HOURS` controls local dump pruning in `BACKUP_DIR` (default `/opt/auto-backup/dumps`, `24` hours in code; `168` recommended in the `Code.gs` server template).
+- **Targets & failures**:
+  - `SHAREPOINT_ENABLED` defaults to `true`; `ONEDRIVE_ENABLED` defaults to `false`.
+  - If Google Sheet sync fails during `run` and `.env.cache` exists, it logs a `WARNING` and reuses the cache.
+  - If a source dump or SharePoint upload fails, remaining sources still run and the command exits non-zero. A failed OneDrive upload logs a `WARNING` and does not fail the cycle.
+
+### Notifications (Discord & Telegram)
+
+When enabled in the Google Sheet tab, `auto-backup run` sends one summary notification at the end of each backup cycle containing the backup status (success or error details), backup timestamp and duration, generated `BACKUP_FILE_NAME` list with sizes, and server IP (`SERVER_IP` from the Sheet, or auto-detected VPS interface IP when blank). Notification delivery errors log a `WARNING` and never fail a successful backup cycle.
+
+| Channel | Enable flag | Required settings | Setup steps |
+|---|---|---|---|
+| Discord | `DISCORD_ENABLED=true` | `DISCORD_WEBHOOK_URL` | Discord channel → **Edit Channel → Integrations → Webhooks → New Webhook → Copy Webhook URL** |
+| Telegram | `TELEGRAM_ENABLED=true` | `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID` | Chat `@BotFather` → `/newbot` to get `TELEGRAM_BOT_TOKEN`, create a Telegram Group, add the bot to the group, and put the group ID (e.g. `-1001234567890`) in `TELEGRAM_CHAT_ID` |
+
+## Common commands
 
 ```bash
-sudo ./uninstall.sh           # stop + disable the timer, remove the systemd units
-                              # (dumps, .env and the log file are KEPT)
-sudo ./uninstall.sh --purge   # additionally remove the install directory
-                              # (dumps/scripts/.env), the log file, and backup_user
-sudo ./uninstall.sh --purge -y  # skip the confirmation prompt
+# Run full cycle (sync -> dump -> SharePoint -> OneDrive -> prune)
+sudo -u backup_user /opt/auto-backup/auto-backup run
+
+# Dump only selected sources (repeatable or comma-separated)
+sudo -u backup_user /opt/auto-backup/auto-backup backup --source mysql --source nginx
+
+# Test uploading a single file
+sudo -u backup_user /opt/auto-backup/auto-backup upload-sharepoint /opt/auto-backup/dumps/<file>
+sudo -u backup_user /opt/auto-backup/auto-backup upload-onedrive /opt/auto-backup/dumps/<file>
+
+# Send a test notification to enabled Discord / Telegram channels
+sudo -u backup_user /opt/auto-backup/auto-backup test-notify
 ```
 
-How it finds what to remove — nothing is hard-coded:
-
-1. `.install-manifest` files under `/opt/*/` (written by `install.sh`), or
-2. if no manifest exists, a scan of `/etc/systemd/system/*.service` for units
-   whose `ExecStart` ends with `scripts/run_backup.sh` — the install dir,
-   service user, and log file are derived from the unit and its `.env`.
-
-Notes:
-
-- Dumps already uploaded to SharePoint/OneDrive are **not** affected.
-- The `requests` Python package is left installed (shared system dependency).
-- Extra instances (e.g. a DEV unit pair) are discovered and removed the same
-  way; a service user shared by several installations is deleted only once.
-- Running it a second time is safe — it reports "nothing to uninstall".
-
-## Optional second copy to OneDrive
-
-On every backup run, the dump is uploaded to SharePoint (primary target), and
-if `ONEDRIVE_ENABLED=true` an additional copy is uploaded to the **OneDrive
-for Business of a user in the Microsoft 365 tenant**.
-It uses **the same Azure AD App Registration** as SharePoint (see the
-[Entra ID App Registration](#entra-id-app-registration-azure-ad) section) —
-the app only needs the `Files.ReadWrite.All` application permission (already
-granted if the SharePoint upload works).
-
-Configuration in `/opt/auto-backup/.env`:
-
-```
-ONEDRIVE_ENABLED=true
-# Email/UPN of the user who owns the OneDrive in the tenant
-ONEDRIVE_USER=backup@comvn.com
-# Target folder on OneDrive (created automatically if it does not exist)
-ONEDRIVE_FOLDER=AutoBackup
-```
-
-Drive resolution order:
-
-1. `ONEDRIVE_DRIVE_ID` is set → use that drive directly (skips the lookup)
-2. Otherwise → `GET /users/{ONEDRIVE_USER}/drive` (the user's OneDrive in the tenant)
-
-Test with any single file:
+### Restore examples
 
 ```bash
-sudo -u backup_user python3 /opt/auto-backup/scripts/upload_onedrive.py /opt/auto-backup/dumps/<file>.sql.gz
+gunzip -c <file>.sql.gz | psql -U <user> -d <db>
+gunzip -c <file>_mysql_*.sql.gz | mysql -u <user> -p <db>
+mongorestore --archive=<file>_mongo_*.archive.gz --gzip
+tar -xzf <file>_nginx_*.tar.gz -C /tmp/nginx-restore
 ```
 
-**Failure behavior:** a failed OneDrive upload does **not** fail the whole
-cycle (it only logs a `WARNING`), because the SharePoint copy is the primary
-one, and the dump remains locally for `RETENTION_HOURS` to allow a retry.
+## Uninstall
 
-> The OneDrive owner must be a **licensed user** in the tenant (with OneDrive
-> for Business). If the `/users/{email}/drive` call returns an error, check
-> whether the user has signed into OneDrive at least once, or fetch the drive
-> id via Graph Explorer
-> (`GET https://graph.microsoft.com/v1.0/users('{email}')/drive`) and set
-> `ONEDRIVE_DRIVE_ID` explicitly.
-
-## Switching to a DEV environment
-
-If you need a separate backup job for DEV, create an additional `.env` with:
-
-```
-SHAREPOINT_FOLDER=<Folder_backup_sharepoint)
-POSTGRES_DATABASE=<db name>
+```bash
+sudo /opt/auto-backup/auto-backup uninstall            # remove timer/units (keeps dumps, .env, log)
+sudo /opt/auto-backup/auto-backup uninstall --purge    # also remove /opt/auto-backup, log, and backup_user
+sudo /opt/auto-backup/auto-backup uninstall --purge -y # skip confirmation prompt
 ```
 
-and a dedicated service/timer pair (rename them and point `ExecStart` to the
-DEV configuration directory).
+Uploaded backups in SharePoint/OneDrive are never deleted.
 
-## Security notes
+## Security
 
-The sensitive values (DB password, Azure AD client secret, SSH/SharePoint
-passwords) are pasted directly into the `.env` file for deployment
-convenience. Since these values have appeared in conversations, consider
-rotating the client secret and related passwords after deployment, and keep
-`.env` at mode `600` (the install script sets this automatically).
+- Keep `/opt/auto-backup/.env` and `.env.cache` at mode `600`.
+- Revoke any VPS immediately by setting its `status` to `revoked` (or deleting its row) in the `_access` tab.
+- Rotate `CLIENT_SECRET` in Entra ID before expiry and update it in the Google Sheet tab.

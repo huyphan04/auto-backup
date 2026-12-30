@@ -1,0 +1,431 @@
+package usecase
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"auto-backup/internal/domain"
+)
+
+type BackupOptions struct {
+	EnvFile      string
+	CacheFile    string
+	SourceFilter []string
+}
+
+type CycleOptions struct {
+	EnvFile   string
+	CacheFile string
+}
+
+type BackupResult struct {
+	DumpFiles   []string
+	IgnoredKeys []string
+}
+
+type BackupService struct {
+	store     EnvStore
+	logRes    LoggerResolver
+	syncSvc   *SyncService
+	dumpers   map[string]Dumper
+	uploaders map[string]Uploader
+	pruner    RetentionPruner
+	notifiers []Notifier
+	ipRes     IPResolver
+	clock     Clock
+}
+
+func NewBackupService(
+	store EnvStore,
+	logRes LoggerResolver,
+	syncSvc *SyncService,
+	dumpers []Dumper,
+	uploaders []Uploader,
+	pruner RetentionPruner,
+	notifiers []Notifier,
+	ipRes IPResolver,
+	clock Clock,
+) *BackupService {
+	dMap := make(map[string]Dumper, len(dumpers))
+	for _, d := range dumpers {
+		dMap[d.Name()] = d
+	}
+	uMap := make(map[string]Uploader, len(uploaders))
+	for _, u := range uploaders {
+		uMap[u.Name()] = u
+	}
+	if clock == nil {
+		clock = time.Now
+	}
+	return &BackupService{
+		store:     store,
+		logRes:    logRes,
+		syncSvc:   syncSvc,
+		dumpers:   dMap,
+		uploaders: uMap,
+		pruner:    pruner,
+		notifiers: notifiers,
+		ipRes:     ipRes,
+		clock:     clock,
+	}
+}
+
+func (b *BackupService) resolveServerIP(env domain.EnvMap) string {
+	if b.ipRes != nil {
+		if ip := strings.TrimSpace(b.ipRes.ResolveServerIP(env)); ip != "" {
+			return ip
+		}
+	}
+	return domain.FirstNonEmpty(env.Get("SERVER_IP"), "unknown")
+}
+
+func (b *BackupService) buildReport(
+	env domain.EnvMap,
+	baseName string,
+	startedAt time.Time,
+	artifacts []domain.BackupArtifact,
+	targets []string,
+	warnings []string,
+	failures []string,
+) domain.BackupReport {
+	finishedAt := b.clock()
+	dur := finishedAt.Sub(startedAt)
+	if dur < 0 {
+		dur = 0
+	}
+	status := domain.BackupStatusSuccess
+	if len(failures) > 0 {
+		status = domain.BackupStatusFailed
+	}
+	return domain.BackupReport{
+		Status:     status,
+		ServerName: domain.ResolveServerLabel(env, baseName),
+		BaseName:   baseName,
+		ServerIP:   b.resolveServerIP(env),
+		StartedAt:  startedAt,
+		FinishedAt: finishedAt,
+		Duration:   dur,
+		Artifacts:  artifacts,
+		Targets:    targets,
+		Warnings:   warnings,
+		Errors:     failures,
+	}
+}
+
+func (b *BackupService) dispatchNotifications(env domain.EnvMap, report domain.BackupReport, log Logger) {
+	for _, n := range b.notifiers {
+		if !n.Enabled(env) {
+			continue
+		}
+		if err := n.Notify(env, report); err != nil {
+			log.Log("notify", fmt.Sprintf("WARNING: %s notification failed: %v", n.Name(), err))
+		} else {
+			log.Log("notify", fmt.Sprintf("INFO: %s notification sent (%s)", n.Name(), report.Status))
+		}
+	}
+}
+
+func (b *BackupService) loadBootstrapEnv(envFile string) (domain.EnvMap, []string) {
+	rawLocal, err := b.store.Read(envFile)
+	if err != nil {
+		rawLocal = nil
+	}
+	allowedLocal, ignored := domain.FilterLocalBootstrap(rawLocal)
+	return domain.MergeEnv(b.store.ProcessEnv(), allowedLocal), ignored
+}
+
+func (b *BackupService) requireSheetURL(env domain.EnvMap, ignored []string) error {
+	if strings.TrimSpace(env.Get("GSHEET_SYNC_URL")) != "" {
+		return nil
+	}
+	return &MissingSheetURLError{IgnoredKeys: ignored}
+}
+
+// MissingSheetURLError allows the CLI layer to print ignored-key warnings to stderr
+// without the usecase writing directly to os.Stderr.
+type MissingSheetURLError struct {
+	IgnoredKeys []string
+}
+
+func (e *MissingSheetURLError) Error() string {
+	return "GSHEET_SYNC_URL is required: database credentials must come from the Google Sheet"
+}
+
+func logIgnoredLocalKeys(log Logger, ignored []string) {
+	for _, k := range ignored {
+		log.Log("run", fmt.Sprintf("WARNING: key %s in .env is ignored, declare it in the Google Sheet", k))
+	}
+}
+
+func (b *BackupService) newDumpRequest(env domain.EnvMap) domain.DumpRequest {
+	return domain.DumpRequest{
+		BackupDir: env.GetOrDefault("BACKUP_DIR", domain.DefaultBackupDir),
+		BaseName:  domain.ResolveBaseName(env),
+		Timestamp: b.clock().Format("0304PM_02_01_2006"),
+		Env:       env,
+	}
+}
+
+func (b *BackupService) pruneCutoff(env domain.EnvMap) time.Time {
+	hours := domain.ResolveRetentionHours(env)
+	return b.clock().Add(-time.Duration(hours*60) * time.Minute)
+}
+
+func (b *BackupService) BackupOnly(opts BackupOptions) (*BackupResult, error) {
+	baseEnv, ignored := b.loadBootstrapEnv(opts.EnvFile)
+	if err := b.requireSheetURL(baseEnv, ignored); err != nil {
+		return nil, err
+	}
+
+	cacheEnv, _ := b.store.Read(opts.CacheFile)
+	env := domain.MergeEnv(baseEnv, cacheEnv)
+
+	log, logWarning := b.logRes.Resolve(env)
+	logIgnoredLocalKeys(log, ignored)
+	if logWarning != "" {
+		log.Log("run", "WARNING: "+logWarning)
+	}
+
+	sourceNames, err := domain.SelectSources(env, opts.SourceFilter)
+	if err != nil {
+		return nil, err
+	}
+	if len(sourceNames) == 0 {
+		return nil, fmt.Errorf("no backup source enabled")
+	}
+
+	req := b.newDumpRequest(env)
+	res := &BackupResult{IgnoredKeys: ignored}
+	var failures []string
+
+	for _, name := range sourceNames {
+		dumper, ok := b.dumpers[name]
+		if !ok {
+			failures = append(failures, fmt.Sprintf("%s: dumper not registered", name))
+			continue
+		}
+		dumpFile, err := dumper.Dump(req, log)
+		if err != nil {
+			failures = append(failures, fmt.Sprintf("%s: %v", name, err))
+			continue
+		}
+		res.DumpFiles = append(res.DumpFiles, dumpFile)
+	}
+
+	b.pruner.Prune(req.BackupDir, b.pruneCutoff(env), log)
+	if len(failures) > 0 {
+		return res, fmt.Errorf("backup failed: %s", strings.Join(failures, "; "))
+	}
+	return res, nil
+}
+
+func (b *BackupService) RunCycle(opts CycleOptions) error {
+	startedAt := b.clock()
+
+	baseEnv, ignored := b.loadBootstrapEnv(opts.EnvFile)
+	if err := b.requireSheetURL(baseEnv, ignored); err != nil {
+		return err
+	}
+
+	var syncWarning string
+	_, err := b.syncSvc.Sync(SyncOptions{
+		EnvFile:   opts.EnvFile,
+		CacheFile: opts.CacheFile,
+		Quiet:     true,
+	})
+	if err != nil {
+		if b.store.Exists(opts.CacheFile) {
+			syncWarning = fmt.Sprintf("Google Sheet sync failed; falling back to existing cache %s", opts.CacheFile)
+		} else {
+			syncErr := fmt.Errorf("Google Sheet sync failed and no cache file exists at %s: %w", opts.CacheFile, err)
+			log, _ := b.logRes.Resolve(baseEnv)
+			baseName := domain.ResolveBaseName(baseEnv)
+			b.dispatchNotifications(baseEnv, b.buildReport(baseEnv, baseName, startedAt, nil, nil, nil, []string{syncErr.Error()}), log)
+			return syncErr
+		}
+	}
+
+	cacheEnv, _ := b.store.Read(opts.CacheFile)
+	env := domain.MergeEnv(baseEnv, cacheEnv)
+
+	log, logWarning := b.logRes.Resolve(env)
+	log.Log("run", "=== Backup cycle started ===")
+	logIgnoredLocalKeys(log, ignored)
+
+	var warnings []string
+	if syncWarning != "" {
+		log.Log("run", "WARNING: "+syncWarning)
+		warnings = append(warnings, syncWarning)
+	}
+	if logWarning != "" {
+		log.Log("run", "WARNING: "+logWarning)
+	}
+
+	req := b.newDumpRequest(env)
+
+	sourceNames, err := domain.SelectSources(env, nil)
+	if err != nil {
+		log.Log("run", fmt.Sprintf("ERROR: %v", err))
+		b.dispatchNotifications(env, b.buildReport(env, req.BaseName, startedAt, nil, nil, warnings, []string{err.Error()}), log)
+		return err
+	}
+	if len(sourceNames) == 0 {
+		err := fmt.Errorf("no backup source enabled")
+		log.Log("run", fmt.Sprintf("ERROR: %v", err))
+		b.dispatchNotifications(env, b.buildReport(env, req.BaseName, startedAt, nil, nil, warnings, []string{err.Error()}), log)
+		return err
+	}
+
+	spEnabled := env.Bool("SHAREPOINT_ENABLED", true)
+	odEnabled := env.Bool("ONEDRIVE_ENABLED", false)
+	var (
+		artifacts  []domain.BackupArtifact
+		failures   []string
+		spUploaded bool
+		odUploaded bool
+	)
+
+	for _, name := range sourceNames {
+		dumper, ok := b.dumpers[name]
+		if !ok {
+			log.Log("run", fmt.Sprintf("ERROR: %s dumper not registered", name))
+			failures = append(failures, fmt.Sprintf("%s: dumper not registered", name))
+			continue
+		}
+
+		dumpFile, err := dumper.Dump(req, log)
+		if err != nil {
+			log.Log("run", fmt.Sprintf("ERROR: %s backup failed: %v", name, err))
+			failures = append(failures, fmt.Sprintf("%s: %v", name, err))
+			continue
+		}
+		size, exists := b.pruner.FileSize(dumpFile)
+		if !exists {
+			log.Log("run", fmt.Sprintf("ERROR: %s backup did not produce a valid dump file", name))
+			failures = append(failures, fmt.Sprintf("%s: missing dump file", name))
+			continue
+		}
+		artifacts = append(artifacts, domain.BackupArtifact{
+			Source:   name,
+			FileName: filepath.Base(dumpFile),
+			Size:     size,
+		})
+
+		if spEnabled {
+			log.Log("run", fmt.Sprintf("Dump created: %s, uploading to SharePoint...", dumpFile))
+			if up, ok := b.uploaders["sharepoint"]; !ok {
+				failures = append(failures, fmt.Sprintf("%s (SharePoint upload): uploader not registered", name))
+			} else if _, err := up.Upload(env, dumpFile, log); err != nil {
+				log.Log("run", fmt.Sprintf("ERROR: upload failed for %s (file kept locally for the next retry)", dumpFile))
+				failures = append(failures, fmt.Sprintf("%s (SharePoint upload): %v", name, err))
+			} else {
+				log.Log("run", fmt.Sprintf("Upload succeeded for %s", dumpFile))
+				spUploaded = true
+			}
+		} else {
+			log.Log("run", fmt.Sprintf("Dump created: %s (SharePoint upload disabled via SHAREPOINT_ENABLED=false)", dumpFile))
+		}
+
+		if odEnabled {
+			log.Log("run", fmt.Sprintf("Uploading %s to OneDrive...", dumpFile))
+			if up, ok := b.uploaders["onedrive"]; ok {
+				if _, err := up.Upload(env, dumpFile, log); err != nil {
+					log.Log("run", fmt.Sprintf("WARNING: OneDrive upload failed for %s (kept locally)", dumpFile))
+					warnings = append(warnings, fmt.Sprintf("%s (OneDrive upload): %v", name, err))
+				} else {
+					log.Log("run", fmt.Sprintf("OneDrive upload succeeded for %s", dumpFile))
+					odUploaded = true
+				}
+			}
+		}
+	}
+
+	b.pruner.Prune(req.BackupDir, b.pruneCutoff(env), log)
+
+	var targets []string
+	if spUploaded {
+		targets = append(targets, "SharePoint")
+	}
+	if odUploaded {
+		targets = append(targets, "OneDrive")
+	}
+	if !spEnabled && !odEnabled && len(artifacts) > 0 {
+		targets = append(targets, "Local VPS")
+	}
+
+	report := b.buildReport(env, req.BaseName, startedAt, artifacts, targets, warnings, failures)
+	b.dispatchNotifications(env, report, log)
+
+	if len(failures) > 0 {
+		msg := strings.Join(failures, "; ")
+		log.Log("run", fmt.Sprintf("ERROR: backup cycle completed with failures: %s", msg))
+		log.Log("run", "=== Backup cycle finished with errors ===")
+		return fmt.Errorf("backup cycle failed: %s", msg)
+	}
+
+	log.Log("run", "=== Backup cycle finished ===")
+	return nil
+}
+
+func (b *BackupService) TestNotify(envFile, cacheFile string) ([]string, error) {
+	baseEnv, _ := b.loadBootstrapEnv(envFile)
+	cacheEnv, _ := b.store.Read(cacheFile)
+	env := domain.MergeEnv(baseEnv, cacheEnv)
+
+	var enabled []Notifier
+	for _, n := range b.notifiers {
+		if n.Enabled(env) {
+			enabled = append(enabled, n)
+		}
+	}
+	if len(enabled) == 0 {
+		return nil, fmt.Errorf("no notification channel enabled (enable DISCORD_ENABLED or TELEGRAM_ENABLED in Google Sheet and run sync)")
+	}
+
+	now := b.clock()
+	baseName := domain.ResolveBaseName(env)
+	sampleFile := domain.BackupFileName(baseName, "postgres", now.Format("0304PM_02_01_2006"), ".sql.gz")
+	report := domain.BackupReport{
+		Status:     domain.BackupStatusSuccess,
+		ServerName: domain.ResolveServerLabel(env, baseName),
+		BaseName:   baseName,
+		ServerIP:   b.resolveServerIP(env),
+		StartedAt:  now,
+		FinishedAt: now,
+		Duration:   0,
+		Artifacts: []domain.BackupArtifact{
+			{Source: "test", FileName: sampleFile, Size: 0},
+		},
+		IsTest: true,
+	}
+
+	var sent []string
+	var errs []string
+	for _, n := range enabled {
+		if err := n.Notify(env, report); err != nil {
+			errs = append(errs, fmt.Sprintf("%s: %v", n.Name(), err))
+		} else {
+			sent = append(sent, n.Name())
+		}
+	}
+	if len(errs) > 0 {
+		return sent, fmt.Errorf("notification test failed: %s", strings.Join(errs, "; "))
+	}
+	return sent, nil
+}
+
+func (b *BackupService) Upload(target, envFile, cacheFile, filePath string) (string, error) {
+	uploader, ok := b.uploaders[target]
+	if !ok {
+		return "", fmt.Errorf("unknown upload target: %s", target)
+	}
+	localEnv, _ := b.store.Read(envFile)
+	cacheEnv, _ := b.store.Read(cacheFile)
+	// Precedence matches original loadEnvDefaults(cache) then loadEnvDefaults(env):
+	// process env > .env.cache > .env.
+	env := domain.MergeEnv(localEnv, cacheEnv, b.store.ProcessEnv())
+	log, _ := b.logRes.Resolve(env)
+	return uploader.Upload(env, filePath, log)
+}

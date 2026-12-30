@@ -1,62 +1,66 @@
 package main
 
 import (
-	"fmt"
 	"os"
-	"strings"
+	"path/filepath"
+	"time"
+
+	"auto-backup/internal/adapter/dumper"
+	"auto-backup/internal/adapter/envfile"
+	"auto-backup/internal/adapter/graph"
+	"auto-backup/internal/adapter/notifier"
+	"auto-backup/internal/adapter/sheets"
+	"auto-backup/internal/adapter/sysops"
+	"auto-backup/internal/cli"
+	"auto-backup/internal/usecase"
 )
 
-func printUsage() {
-	fmt.Print(`Usage: auto-backup <command> [options]
-
-Commands:
-  run                Run one full backup cycle (sync -> pg_dump -> SharePoint -> OneDrive)
-  backup             Dump PostgreSQL to .sql.gz and prune old local dumps
-  sync               Sync configuration from Google Sheet into .env.cache
-  upload-sharepoint  Upload a file to SharePoint via Microsoft Graph
-  upload-onedrive    Upload a file to OneDrive via Microsoft Graph
-  install            Install auto-backup under /opt/auto-backup as a systemd timer service
-  uninstall          Stop/remove systemd units (use --purge to remove data, log, and user)
-  help               Show this help
-`)
+func baseDir() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return "."
+	}
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+	return filepath.Dir(exe)
 }
 
 func main() {
-	if len(os.Args) < 2 {
-		printUsage()
-		os.Exit(1)
+	dir := baseDir()
+
+	store := envfile.NewStore()
+	logRes := envfile.NewLogResolver(time.Now)
+	sheetClient := sheets.NewClient()
+	graphClient := graph.NewClient()
+
+	syncSvc := usecase.NewSyncService(store, sheetClient)
+	backupSvc := usecase.NewBackupService(
+		store,
+		logRes,
+		syncSvc,
+		dumper.All(),
+		[]usecase.Uploader{
+			graph.NewSharePointUploader(graphClient),
+			graph.NewOneDriveUploader(graphClient),
+		},
+		dumper.NewFSPruner(),
+		notifier.All(),
+		notifier.NewHostIPResolver(),
+		time.Now,
+	)
+	sysInstaller := sysops.NewSystemdInstaller(store)
+
+	app := &cli.App{
+		Sync:             syncSvc,
+		Backup:           backupSvc,
+		System:           sysInstaller,
+		DefaultEnvPath:   filepath.Join(dir, ".env"),
+		DefaultCachePath: filepath.Join(dir, ".env.cache"),
+		Stdin:            os.Stdin,
+		Stdout:           os.Stdout,
+		Stderr:           os.Stderr,
 	}
 
-	cmd := strings.ToLower(os.Args[1])
-	args := os.Args[2:]
-
-	var err error
-	switch cmd {
-	case "run":
-		err = cmdRun(args)
-	case "backup":
-		err = cmdBackup(args)
-	case "sync":
-		err = cmdSync(args)
-	case "upload-sharepoint":
-		err = cmdUploadSharePoint(args)
-	case "upload-onedrive":
-		err = cmdUploadOneDrive(args)
-	case "install":
-		err = cmdInstall(args)
-	case "uninstall":
-		err = cmdUninstall(args)
-	case "help", "-h", "--help":
-		printUsage()
-		return
-	default:
-		fmt.Fprintf(os.Stderr, "Unknown command: %s\n\n", os.Args[1])
-		printUsage()
-		os.Exit(1)
-	}
-
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
+	os.Exit(app.Run(os.Args[1:]))
 }
