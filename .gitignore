@@ -1,5 +1,6 @@
 __pycache__/
 *.pyc
+.agents/*
 .env.cache
 .env.cache.bak
 .env.cache.tmp
