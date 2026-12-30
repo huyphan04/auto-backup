@@ -1,2 +1,7 @@
 __pycache__/
 *.pyc
+.env.cache
+.env.cache.bak
+.env.cache.tmp
+.env.bak
+.env.tmp

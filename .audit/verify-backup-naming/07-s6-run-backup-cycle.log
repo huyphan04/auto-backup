@@ -1,0 +1,32 @@
+=== 07 s6-run-backup-cycle ===
+started : 2026-12-25T17:36:50.4253433+07:00
+container: abverify
+command : 
+rm -rf /opt/auto-backup/dumps/* /opt/auto-backup/backup.log
+/tmp/mkenv.sh /opt/auto-backup "ScoreX_Dev" 24 >/dev/null
+printf "SHAREPOINT_ENABLED=false\nONEDRIVE_ENABLED=false\n" >> /opt/auto-backup/.env
+echo "=== run_backup.sh (uploads disabled) ==="
+/opt/auto-backup/scripts/run_backup.sh; echo "exit=$?"
+echo "--- dumps dir:"; ls -la /opt/auto-backup/dumps/
+echo "--- cycle log:"; cat /opt/auto-backup/backup.log
+B=$(ls /opt/auto-backup/dumps/ | head -1)
+echo "$B" | grep -qE "^ScoreX_Dev_[0-9]{2}[0-9]{2}(AM|PM)_[0-9]{2}_[0-9]{2}_[0-9]{4}\.sql\.gz$" && echo "ORCHESTRATOR-NAME-OK" || echo "ORCHESTRATOR-NAME-BAD"
+grep -q "Backup cycle started" /opt/auto-backup/backup.log && grep -q "Backup cycle finished" /opt/auto-backup/backup.log && echo "CYCLE-LOG-OK" || echo "CYCLE-LOG-BAD"
+
+--- output ---
+=== run_backup.sh (uploads disabled) ===
+exit=0
+--- dumps dir:
+total 12
+drwxr-xr-x 2 root root 4096 Dec 25 10:36 .
+drwxr-xr-x 4 root root 4096 Dec 25 10:36 ..
+-rw-r--r-- 1 root root  861 Dec 25 10:36 ScoreX_Dev_1036AM_25_12_2026.sql.gz
+--- cycle log:
+[2026-12-25 10:36:50] [run] === Backup cycle started ===
+[2026-12-25 10:36:50] [dump] Starting backup of database 'scorex_test'
+[2026-12-25 10:36:50] [dump] Backup completed successfully: /opt/auto-backup/dumps/ScoreX_Dev_1036AM_25_12_2026.sql.gz (4.0K)
+[2026-12-25 10:36:50] [run] Dump created: /opt/auto-backup/dumps/ScoreX_Dev_1036AM_25_12_2026.sql.gz (SharePoint upload disabled via SHAREPOINT_ENABLED=false)
+[2026-12-25 10:36:50] [run] === Backup cycle finished ===
+ORCHESTRATOR-NAME-OK
+CYCLE-LOG-OK
+--- exit: 0 | finished: 2026-12-25T17:36:50.9202125+07:00

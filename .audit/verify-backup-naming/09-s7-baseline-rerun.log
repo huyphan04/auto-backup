@@ -1,0 +1,23 @@
+=== 09 s7-baseline-rerun ===
+started : 2026-12-25T17:37:13.4072214+07:00
+container: abverify
+command : 
+rm -rf /opt/baseline/dumps/* /opt/baseline/backup.log
+/tmp/mkenv.sh /opt/baseline "ScoreX Dev" 24 >/dev/null
+echo "=== run BASELINE (HEAD, CRLF-normalized) with BACKUP_FILE_NAME=ScoreX Dev ==="
+OUT=$(/opt/baseline/scripts/backup_postgres.sh); echo "exit=$?"
+B=$(basename "$OUT"); echo "basename: $B"
+echo "--- new-format regex (expected FAIL on baseline):"
+echo "$B" | grep -qE "^ScoreX_Dev_[0-9]{2}[0-9]{2}(AM|PM)_[0-9]{2}_[0-9]{2}_[0-9]{4}\.sql\.gz$" && echo "NEW-FORMAT-MATCH (control broken)" || echo "NEW-FORMAT-NO-MATCH (control works)"
+echo "--- old-format regex (expected MATCH):"
+echo "$B" | grep -qE "^scorex_test_[0-9]{8}_[0-9]{6}\.sql\.gz$" && echo "OLD-FORMAT-MATCH (baseline confirmed: BACKUP_FILE_NAME ignored, 24h format)" || echo "OLD-FORMAT-NO-MATCH (unexpected)"
+
+--- output ---
+=== run BASELINE (HEAD, CRLF-normalized) with BACKUP_FILE_NAME=ScoreX Dev ===
+exit=0
+basename: scorex_test_20261225_103713.sql.gz
+--- new-format regex (expected FAIL on baseline):
+NEW-FORMAT-NO-MATCH (control works)
+--- old-format regex (expected MATCH):
+OLD-FORMAT-MATCH (baseline confirmed: BACKUP_FILE_NAME ignored, 24h format)
+--- exit: 0 | finished: 2026-12-25T17:37:13.8721614+07:00

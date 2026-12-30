@@ -90,10 +90,12 @@ if [[ ${#INSTALLATIONS[@]} -eq 0 ]]; then
     install_dir="${exec_start%/$RUNNER_SUFFIX}"
     service_user="$(sed -nE 's/^[[:space:]]*User=//p' "$unit" | head -n1)"
     log_file=""
-    env_file="$install_dir/.env"
-    if [[ -f "$env_file" ]]; then
-      log_file="$(sed -nE 's/^[[:space:]]*LOG_FILE=//p' "$env_file" | tail -n1)"
-    fi
+    for env_file in "$install_dir/.env.cache" "$install_dir/.env"; do
+      if [[ -f "$env_file" ]]; then
+        log_file="$(sed -nE 's/^[[:space:]]*LOG_FILE=//p' "$env_file" | tail -n1)"
+        [[ -n "$log_file" ]] && break
+      fi
+    done
     if [[ -z "$log_file" ]]; then
       guess="/var/log/$(basename "$install_dir").log"
       [[ -f "$guess" ]] && log_file="$guess"

@@ -1,0 +1,36 @@
+=== 04 s3-sanitize-rerun ===
+started : 2026-12-25T17:36:12.8270887+07:00
+container: abverify
+command : 
+/tmp/mkenv.sh /opt/auto-backup "Score X/Dev!@#" 24 >/dev/null
+echo "=== run: Score X/Dev!@# ==="
+OUT=$(/opt/auto-backup/scripts/backup_postgres.sh); echo "exit=$?"
+B=$(basename "$OUT"); echo "basename: $B"
+echo "$B" | grep -qE "^Score_X_Dev_+[0-9]{2}[0-9]{2}(AM|PM)_[0-9]{2}_[0-9]{2}_[0-9]{4}\.sql\.gz$" && echo "SANITIZE-OK (per-char, runs kept)" || echo "SANITIZE-BAD"
+echo "$B" | grep -qE "^[A-Za-z0-9._-]+$" && echo "CHARS-SAFE (graph-url safe, no / traversal)" || echo "CHARS-UNSAFE"
+echo
+echo "=== edge: only-garbage name ?? ** !! ==="
+/tmp/mkenv.sh /opt/auto-backup "?? ** !!" 24 >/dev/null
+B2=$(basename "$(/opt/auto-backup/scripts/backup_postgres.sh)"); echo "basename: $B2"
+echo "$B2" | grep -qE "^scorex_test_" && echo "GARBAGE-FALLBACK-OK" || echo "GARBAGE-FALLBACK-BAD"
+echo
+echo "=== edge: user typed ScoreX_Dev.sql.gz ==="
+/tmp/mkenv.sh /opt/auto-backup "ScoreX_Dev.sql.gz" 24 >/dev/null
+B3=$(basename "$(/opt/auto-backup/scripts/backup_postgres.sh)"); echo "basename: $B3"
+echo "$B3" | grep -qE "^ScoreX_Dev_[0-9]{2}[0-9]{2}(AM|PM)_[0-9]{2}_[0-9]{2}_[0-9]{4}\.sql\.gz$" && echo "EXT-STRIP-OK" || echo "EXT-STRIP-BAD"
+
+--- output ---
+=== run: Score X/Dev!@# ===
+exit=0
+basename: Score_X_Dev____1036AM_25_12_2026.sql.gz
+SANITIZE-OK (per-char, runs kept)
+CHARS-SAFE (graph-url safe, no / traversal)
+
+=== edge: only-garbage name ?? ** !! ===
+basename: scorex_test_1036AM_25_12_2026.sql.gz
+GARBAGE-FALLBACK-OK
+
+=== edge: user typed ScoreX_Dev.sql.gz ===
+basename: ScoreX_Dev_1036AM_25_12_2026.sql.gz
+EXT-STRIP-OK
+--- exit: 0 | finished: 2026-12-25T17:36:13.7930456+07:00

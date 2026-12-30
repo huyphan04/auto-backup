@@ -21,10 +21,20 @@ import requests
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 ENV_FILE = SCRIPT_DIR.parent / ".env"
+CACHE_FILE = SCRIPT_DIR.parent / ".env.cache"
 
 GRAPH_ROOT = "https://graph.microsoft.com/v1.0"
 LARGE_FILE_THRESHOLD = 4 * 1024 * 1024   # Graph's simple-upload limit
 CHUNK_SIZE = 5 * 1024 * 1024             # must be a multiple of 320 KiB
+
+
+def _unquote_env_value(value: str) -> str:
+    """Strip matching single or double quotes from a .env value."""
+    if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
+        return value[1:-1].replace("'\\''", "'")
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return value[1:-1]
+    return value
 
 
 def load_env(path: Path) -> None:
@@ -33,19 +43,21 @@ def load_env(path: Path) -> None:
     Steps:
       1. Return immediately if the file does not exist.
       2. Parse every non-empty, non-comment line containing "=".
-      3. Store each key with os.environ.setdefault() so that real
+      3. Strip surrounding single/double quotes (matching bash `source`).
+      4. Store each key with os.environ.setdefault() so that real
          environment variables take precedence over file values.
     """
     if not path.exists():
         return
-    for line in path.read_text().splitlines():
+    for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
         key, _, value = line.partition("=")
-        os.environ.setdefault(key.strip(), value.strip())
+        os.environ.setdefault(key.strip(), _unquote_env_value(value.strip()))
 
 
+load_env(CACHE_FILE)
 load_env(ENV_FILE)
 
 

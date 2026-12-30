@@ -1,0 +1,36 @@
+=== 06 s5-dump-failure ===
+started : 2026-12-25T17:36:42.5386501+07:00
+container: abverify
+command : 
+rm -rf /opt/auto-backup/dumps/* /opt/auto-backup/backup.log
+# bad db name -> pg_dump fails
+/tmp/mkenv.sh /opt/auto-backup "ScoreX_Dev" 24 nonexistent_db >/dev/null
+echo "=== run with nonexistent db ==="
+OUT=$(/opt/auto-backup/scripts/backup_postgres.sh 2>/tmp/s5.err); CODE=$?
+echo "exit=$CODE"
+echo "--- stdout: [$OUT]"
+echo "--- stderr (tail):"; tail -3 /tmp/s5.err
+echo "--- tmp files left in dumps dir:"; ls /opt/auto-backup/dumps/*.tmp 2>/dev/null || echo "(none)"
+echo "--- dumps dir:"; ls -la /opt/auto-backup/dumps/
+echo "--- log:"; cat /opt/auto-backup/backup.log
+[[ $CODE -eq 1 ]] && echo "EXIT-1-OK" || echo "EXIT-UNEXPECTED"
+[[ -z "$(ls /opt/auto-backup/dumps/*.tmp 2>/dev/null)" ]] && echo "NO-TMP-LEAK (ok)" || echo "TMP-LEAK (bad)"
+
+--- output ---
+=== run with nonexistent db ===
+exit=1
+--- stdout: []
+--- stderr (tail):
+pg_dump: error: connection to server at "127.0.0.1", port 5432 failed: FATAL:  database "nonexistent_db" does not exist
+--- tmp files left in dumps dir:
+(none)
+--- dumps dir:
+total 8
+drwxr-xr-x 2 root root 4096 Dec 25 10:36 .
+drwxr-xr-x 4 root root 4096 Dec 25 10:36 ..
+--- log:
+[2026-12-25 10:36:42] [dump] Starting backup of database 'nonexistent_db'
+[2026-12-25 10:36:42] [dump] ERROR: pg_dump failed
+EXIT-1-OK
+NO-TMP-LEAK (ok)
+--- exit: 0 | finished: 2026-12-25T17:36:42.8871640+07:00

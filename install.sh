@@ -31,7 +31,7 @@ LOG_FILE="/var/log/auto-backup.log"
 SERVICE_USER="backup_user"
 PROJECT_NAME="auto-backup"
 UNIT_NAME="auto-backup"
-INTERVAL_HOURS="2"
+INTERVAL_HOURS="4"
 SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 DRY_RUN=false
@@ -62,13 +62,18 @@ while [[ $# -gt 0 ]]; do
   shift
 done
 
-# Read a value from the installed .env file (last occurrence wins);
-# fall back to the given default when unset or empty.
+# Read a value from the installed .env.cache (preferred) or .env file
+# (last occurrence wins); fall back to the given default when unset or empty.
 env_value() {
-  local key="$1" default="$2" value=""
-  if [[ -f "$INSTALL_DIR/.env" ]]; then
-    value="$(sed -nE "s/^[[:space:]]*${key}=//p" "$INSTALL_DIR/.env" | tail -n1)"
-  fi
+  local key="$1" default="$2" value="" f
+  for f in "$INSTALL_DIR/.env.cache" "$INSTALL_DIR/.env"; do
+    if [[ -f "$f" ]]; then
+      value="$(sed -nE "s/^[[:space:]]*${key}=//p" "$f" | tail -n1)"
+      if [[ -n "$value" ]]; then
+        break
+      fi
+    fi
+  done
   echo "${value:-$default}"
 }
 
@@ -345,6 +350,7 @@ echo ">> Done."
 echo "   Check timer status : systemctl status $UNIT_NAME.timer"
 echo "   Check next run time: systemctl list-timers $UNIT_NAME.timer"
 echo "   Test run manually  : sudo -u $SERVICE_USER $INSTALL_DIR/scripts/run_backup.sh"
+echo "   Check GSheet sync  : sudo -u $SERVICE_USER python3 $INSTALL_DIR/scripts/sync_env.py --dry-run"
 echo "   Watch logs         : tail -f $LOG_FILE"
 echo "   Uninstall          : sudo ./uninstall.sh         (keep data)"
 echo "                        sudo ./uninstall.sh --purge (remove everything)"

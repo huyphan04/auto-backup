@@ -1,19 +1,144 @@
-# Scorex Backup — PostgreSQL → SharePoint / OneDrive (every 2 hours)
+# Scorex Backup — PostgreSQL → SharePoint / OneDrive (every 4 hours)
+
+> Current deployment (backup server): OneDrive-only target, set in
+> `/opt/auto-backup/.env` (`SHAREPOINT_ENABLED=false`, `ONEDRIVE_ENABLED=true`,
+> `ONEDRIVE_USER` + `ONEDRIVE_FOLDER` point at the tenant user's OneDrive).
 
 ## Components
 
 | File | Function |
 |---|---|
-| `scripts/backup_postgres.sh` | Runs `pg_dump` + gzip on the database, stores the dump in `dumps/`, and prunes local files older than `RETENTION_HOURS` |
+| `scripts/backup_postgres.sh` | Runs `pg_dump` + gzip on the database, stores the dump in `dumps/` named `<BACKUP_PROJECT_NAME>_<hhmmAM/PM>_<dd>_<mm>_<yyyy>.sql.gz`, and prunes local files older than `RETENTION_HOURS` |
 | `scripts/graph_common.py` | Shared Microsoft Graph helpers: Azure AD token acquisition, upload (switches to an upload session for files > 4 MB), retry with backoff |
 | `scripts/upload_sharepoint.py` | Uploads a file to SharePoint via the Microsoft Graph API |
 | `scripts/upload_onedrive.py` | **(new)** Uploads a file to OneDrive via the Microsoft Graph API (business or personal) |
-| `scripts/run_backup.sh` | Orchestrator: dump → upload to SharePoint → (optional) upload to OneDrive, with logging |
+| `scripts/sync_env.py` | Syncs all project config from the configured Google Sheet tab into `.env.cache` (runs automatically on every backup cycle, keeping `.env` minimal) |
+| `google-apps-script/Code.gs` | Google Apps Script Web App deployed inside the config Google Sheet (1 tab = 1 project, `KEY \| VALUE`) |
+| `google-apps-script/sheet-template.env` | Reference template of all `KEY=VALUE` variables to put on each Google Sheet tab |
+| `scripts/run_backup.sh` | Orchestrator: dump → upload to the configured target(s) (SharePoint and/or OneDrive), with logging |
 | `.env.example` | Configuration for DB + Azure AD + SharePoint + OneDrive |
 | `systemd/auto-backup.service` | Unit that runs `run_backup.sh` as `backup_user` |
-| `systemd/auto-backup.timer` | Triggers the service every 2 hours (`OnCalendar=*-*-* 00/2:00:00`) |
+| `systemd/auto-backup.timer` | Triggers the service every 4 hours (`OnCalendar=*-*-* 00/4:00:00`) |
 | `install.sh` | Full installation: runs the **preflight (dry-run) checks first** and only installs when they all pass; creates the user, directories, **log file with correct permissions before the first run**, copies files, renders the systemd units from the templates, writes `.install-manifest`, and enables the timer. `--dry-run` runs the checks only |
 | `uninstall.sh` | Full removal: stops/disables the timer and removes the systemd units; `--purge` also removes the install directory, log file, and `backup_user` |
+
+## Backup file name
+
+Each dump is named `<BACKUP_PROJECT_NAME>_<hhmmAM/PM>_<dd>_<mm>_<yyyy>.sql.gz`
+— the project name is synced from Google Sheet (or set directly in
+`/opt/auto-backup/.env`), and the backup time is appended automatically:
+
+```
+BACKUP_PROJECT_NAME=scorex
+→ scorex_0800AM_30_12_2026.sql.gz   (8:00 AM, 30 Dec 2026)
+```
+
+- Fallback order when `BACKUP_PROJECT_NAME` is empty or unset: legacy
+  `BACKUP_FILE_NAME` → `POSTGRES_DATABASE`.
+- Characters outside `A-Z a-z 0-9 . _ -` (spaces, `/`, …) are replaced with
+  `_`, so the name is always safe as a filename and in Microsoft Graph
+  upload URLs.
+- Two runs within the same minute with the same name overwrite each other
+  (the timer runs every 4 hours, so this only matters for manual runs).
+
+## Google Sheet Sync (Multi-project `.env`)
+
+All project configuration (PostgreSQL, `PG_DUMP_BIN`, paths, `BACKUP_PROJECT_NAME`,
+Azure AD, SharePoint, OneDrive) lives in a **Google Sheet** — the server's
+`/opt/auto-backup/.env` only keeps 4 bootstrap keys:
+
+```dotenv
+GSHEET_SYNC_URL=https://script.google.com/macros/s/<DEPLOYMENT_ID>/exec
+GSHEET_CLIENT_ID=vps-scorex-prod
+GSHEET_SYNC_TOKEN=<your-client-token>
+GSHEET_WORKSHEET=scorex
+```
+
+- **Why `Who has access: Anyone` + `_access` allowlist**: on personal Gmail
+  (`@gmail.com`), Google revokes OAuth2 user refresh tokens after 7 days in
+  Testing mode, which breaks unattended VPS sync. So the Web App keeps
+  `Who has access: Anyone` at Google's transport layer, while `Code.gs`
+  enforces strict per-client access control from a system tab named `_access`:
+  - **Fail-closed by default**: only a `client_id` whose `status` is exactly
+    `approved` and whose token matches `token_hash` (`sha256:<hex>`) can call
+    the API.
+  - **Instant revocation**: change `status` from `approved` to `revoked` (or
+    delete the row) in the Sheet — the VPS is blocked immediately with no
+    redeploy required.
+  - **Per-project scoping**: `allowed_projects` limits each client to specific
+    tab names (comma-separated, e.g. `scorex,billing`, or `*` for all non-`_`
+    tabs). System tabs starting with `_` (such as `_access`) are never exposed.
+  - **Audit trail**: `last_used_at` (ISO-8601 UTC) is updated automatically on
+    every authorized request.
+- **`_access` tab columns**:
+  `client_id | token_hash | allowed_projects | status | last_used_at | note`
+- **Sheet layout**: each **worksheet tab** is one project (tab name = project
+  name, e.g. `scorex`), with two columns: **Column A = `KEY`**,
+  **Column B = `VALUE`**. Copy the list of keys from
+  [google-apps-script/sheet-template.env](google-apps-script/sheet-template.env).
+- **If `BACKUP_PROJECT_NAME` is omitted** in a tab, `sync_env.py` automatically
+  sets `BACKUP_PROJECT_NAME=<tab name>`.
+- **Runtime sync & offline fallback**: every time `run_backup.sh` runs, it
+  automatically pulls the latest config from `GSHEET_WORKSHEET` into
+  `/opt/auto-backup/.env.cache` (mode `600`). `/opt/auto-backup/.env` is never
+  overwritten. If the Google Sheet API is unreachable, `run_backup.sh` logs a
+  `WARNING` and falls back to the last `.env.cache`.
+
+### Step 1: Deploy the Apps Script Web App
+
+1. Open your Google Sheet → **Extensions** → **Apps Script**.
+2. Paste [google-apps-script/Code.gs](google-apps-script/Code.gs) into `Code.gs` and save.
+3. Run `initAccessSheet()` once in Apps Script (or reload the Sheet →
+   **Auto-Backup → Init `_access` tab**) to create the `_access` tab with
+   headers and status dropdown validation (`approved`, `pending`, `revoked`).
+4. Click **Deploy** → **New deployment** (or **Manage deployments → Edit →
+   New version**) → **Web app**:
+   - **Execute as**: *Me*
+   - **Who has access**: *Anyone* (required for unattended VPS requests; access
+     is enforced by the `_access` tab)
+5. Remove the legacy `SYNC_API_TOKEN` from **Project Settings → Script
+   Properties** if it exists.
+6. Copy the Web App URL.
+
+### Step 2: Generate a per-client token and approve it in `_access`
+
+Run locally (no `.env` or network required):
+
+```bash
+python3 scripts/sync_env.py --generate-token --client-id vps-scorex-prod
+```
+
+1. Copy the printed `token_hash` (`sha256:...`) into a new row in the `_access`
+   tab with:
+   - `client_id`: `vps-scorex-prod`
+   - `token_hash`: `sha256:<generated-hex>`
+   - `allowed_projects`: `scorex` (or comma-separated tabs, or `*`)
+   - `status`: `approved` (set to `pending` or `revoked` to block access)
+2. To revoke a VPS later, change its `status` to `revoked` (or delete the row).
+
+### Step 3: Configure the 4 bootstrap keys on the VPS
+
+Put only these 4 lines in `/opt/auto-backup/.env`:
+
+```dotenv
+GSHEET_SYNC_URL=https://script.google.com/macros/s/<DEPLOYMENT_ID>/exec
+GSHEET_CLIENT_ID=vps-scorex-prod
+GSHEET_SYNC_TOKEN=<generated-token>
+GSHEET_WORKSHEET=scorex
+```
+
+### Step 4: Test `sync_env.py`
+
+```bash
+# List all project tabs available in the Google Sheet
+sudo -u backup_user python3 /opt/auto-backup/scripts/sync_env.py --list
+
+# Preview masked diff against .env.cache without changing any file
+sudo -u backup_user python3 /opt/auto-backup/scripts/sync_env.py --dry-run
+
+# Manually refresh /opt/auto-backup/.env.cache (mode 600)
+sudo -u backup_user python3 /opt/auto-backup/scripts/sync_env.py
+```
 
 ## Entra ID App Registration (Azure AD)
 

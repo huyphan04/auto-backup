@@ -1,0 +1,34 @@
+=== 03 s3-sanitize-special-chars ===
+started : 2026-12-25T17:35:45.7443631+07:00
+container: abverify
+command : 
+/tmp/mkenv.sh /opt/auto-backup "Score X/Dev!@#" 24 >/dev/null
+echo "=== run ==="
+OUT=$(/opt/auto-backup/scripts/backup_postgres.sh)
+echo "exit=$?"
+echo "--- basename: $(basename "$OUT")"
+echo "--- expected: Score_X_Dev_<ts>.sql.gz"
+B=$(basename "$OUT")
+[[ "$B" == Score_X_Dev_[0-9][0-9][0-9][0-9](AM|PM)_* ]] && echo "SANITIZE-OK" || echo "SANITIZE-BAD"
+echo "--- char safety (only [A-Za-z0-9._-] in name):"
+echo "$B" | grep -qE "^[A-Za-z0-9._-]+$" && echo "CHARS-SAFE" || echo "CHARS-UNSAFE"
+echo "--- edge: name of only garbage chars (fallback expected):"
+/tmp/mkenv.sh /opt/auto-backup "?? ** !!" 24 >/dev/null
+OUT2=$(/opt/auto-backup/scripts/backup_postgres.sh)
+echo "basename: $(basename "$OUT2")"
+[[ "$(basename "$OUT2")" == scorex_test_* ]] && echo "GARBAGE-FALLBACK-OK" || echo "GARBAGE-FALLBACK-BAD"
+echo "--- edge: user typed full name with .sql.gz (strip expected):"
+/tmp/mkenv.sh /opt/auto-backup "ScoreX_Dev.sql.gz" 24 >/dev/null
+OUT3=$(/opt/auto-backup/scripts/backup_postgres.sh)
+echo "basename: $(basename "$OUT3")"
+[[ "$(basename "$OUT3")" == ScoreX_Dev_[0-9]* ]] && echo "EXT-STRIP-OK" || echo "EXT-STRIP-BAD"
+
+--- output ---
+=== run ===
+exit=0
+--- basename: Score_X_Dev____1035AM_25_12_2026.sql.gz
+--- expected: Score_X_Dev_<ts>.sql.gz
+bash: -c: line 9: syntax error in conditional expression: unexpected token `('
+bash: -c: line 9: syntax error near `Score_X_Dev_[0-9][0-9][0-9][0-9](A'
+bash: -c: line 9: `[[ "$B" == Score_X_Dev_[0-9][0-9][0-9][0-9](AM|PM)_* ]] && echo "SANITIZE-OK" || echo "SANITIZE-BAD"'
+--- exit: 2 | finished: 2026-12-25T17:35:46.2813303+07:00
