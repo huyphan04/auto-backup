@@ -1,6 +1,7 @@
 __pycache__/
 *.pyc
 .agents/*
+.audit/verify-backup-naming/*.log
 .env.cache
 .env.cache.bak
 .env.cache.tmp
