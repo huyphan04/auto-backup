@@ -1,0 +1,74 @@
+name: Sync to Company Repo
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: sync-to-company
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    env:
+      COMPANY_REPO: git@github.com:networld-solution/auto-backup.git
+      TARGET_BRANCH: main
+      TZ: Asia/Ho_Chi_Minh
+
+    steps:
+      - name: Checkout source repo
+        uses: actions/checkout@v4
+
+      - name: Configure SSH for company repo
+        env:
+          COMPANY_REPO_SSH_KEY: ${{ secrets.COMPANY_REPO_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$COMPANY_REPO_SSH_KEY" ]; then
+            echo "::error::Missing secret COMPANY_REPO_SSH_KEY. Add the Deploy Key private key in Settings > Secrets and variables > Actions."
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$COMPANY_REPO_SSH_KEY" > ~/.ssh/company_deploy_key
+          chmod 600 ~/.ssh/company_deploy_key
+          ssh-keyscan -t ed25519 github.com >> ~/.ssh/known_hosts
+
+      - name: Sync files and push to company repo
+        env:
+          GIT_SSH_COMMAND: ssh -i ~/.ssh/company_deploy_key -o IdentitiesOnly=yes
+          GIT_AUTHOR_NAME: ${{ github.actor }}
+          GIT_AUTHOR_EMAIL: ${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com
+          GIT_COMMITTER_NAME: ${{ github.actor }}
+          GIT_COMMITTER_EMAIL: ${{ github.actor_id }}+${{ github.actor }}@users.noreply.github.com
+        run: |
+          set -euo pipefail
+          WORK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$WORK_DIR"' EXIT
+
+          git clone --depth 1 --branch "$TARGET_BRANCH" "$COMPANY_REPO" "$WORK_DIR"
+
+          cp -p README.md auto-backup .env.example "$WORK_DIR/"
+
+          cd "$WORK_DIR"
+          git add -- README.md auto-backup .env.example
+
+          if git diff --cached --quiet; then
+            echo "No changes to sync."
+            exit 0
+          fi
+
+          COMMIT_MSG="Update $(date +'%d/%m/%Y %H:%M:%S')"
+          git commit -m "$COMMIT_MSG"
+          git push origin "$TARGET_BRANCH"
+          echo "Synced successfully with commit: $COMMIT_MSG"
+
+      - name: Clean up SSH key
+        if: always()
+        run: rm -f ~/.ssh/company_deploy_key
