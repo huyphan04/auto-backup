@@ -5,3 +5,4 @@ __pycache__/
 .env.cache.tmp
 .env.bak
 .env.tmp
+.env
