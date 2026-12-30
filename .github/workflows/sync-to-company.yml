@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   sync:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       COMPANY_REPO: git@github.com:networld-solution/auto-backup.git
       TARGET_BRANCH: main
