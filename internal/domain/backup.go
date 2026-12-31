@@ -25,6 +25,12 @@ var (
 	unsafeNameChars = regexp.MustCompile(`[^A-Za-z0-9._-]`)
 	onlyPunctChars  = regexp.MustCompile(`^[._-]+$`)
 
+	allowedDumpBins = map[string]map[string]bool{
+		"postgres": {"pg_dump": true},
+		"mysql":    {"mysqldump": true, "mariadb-dump": true},
+		"mongo":    {"mongodump": true},
+	}
+
 	postgresSystemDBs = map[string]bool{
 		"template0":         true,
 		"template1":         true,
@@ -536,6 +542,44 @@ func EscapeOptionQuoted(val string) string {
 	return `"` + r.Replace(val) + `"`
 }
 
+func ValidateDumpBin(engine, bin string) error {
+	trimmed := strings.TrimSpace(bin)
+	if trimmed == "" {
+		return fmt.Errorf("%s dump binary path cannot be empty", engine)
+	}
+	if strings.ContainsAny(trimmed, "\n\r\x00") {
+		return fmt.Errorf("invalid control character in %s dump binary %q", engine, bin)
+	}
+	for _, seg := range strings.Split(filepath.ToSlash(trimmed), "/") {
+		if seg == ".." {
+			return fmt.Errorf("path traversal not allowed in %s dump binary %q", engine, bin)
+		}
+	}
+	base := strings.ToLower(filepath.Base(trimmed))
+	for _, suf := range []string{".exe", ".cmd", ".bat"} {
+		base = strings.TrimSuffix(base, suf)
+	}
+	allowed, ok := allowedDumpBins[engine]
+	if !ok || !allowed[base] {
+		return fmt.Errorf("disallowed %s dump binary %q (basename %q not in allowlist)", engine, bin, base)
+	}
+	return nil
+}
+
+func ValidateDatabaseName(name string) error {
+	trimmed := strings.TrimSpace(name)
+	if trimmed == "" {
+		return fmt.Errorf("database name cannot be empty")
+	}
+	if strings.HasPrefix(trimmed, "-") {
+		return fmt.Errorf("invalid database name %q: cannot start with '-'", name)
+	}
+	if strings.ContainsAny(trimmed, "\n\r\x00") {
+		return fmt.Errorf("invalid database name %q: contains control characters", name)
+	}
+	return nil
+}
+
 func BuildMySQLArgs(defaultsFile, db string) []string {
 	return []string{
 		"--defaults-extra-file=" + defaultsFile,
@@ -543,6 +587,7 @@ func BuildMySQLArgs(defaultsFile, db string) []string {
 		"--quick",
 		"--routines",
 		"--triggers",
+		"--",
 		db,
 	}
 }

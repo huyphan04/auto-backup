@@ -323,3 +323,73 @@ func TestResolveProjectAndProjectFileName(t *testing.T) {
 		t.Error("unexpected IsMongoSystemDB result")
 	}
 }
+
+func TestSecurityValidatorsAndRedaction(t *testing.T) {
+	// Dump binary allowlist
+	if err := ValidateDumpBin("postgres", "/usr/bin/pg_dump"); err != nil {
+		t.Errorf("expected pg_dump allowed: %v", err)
+	}
+	if err := ValidateDumpBin("mysql", "mariadb-dump"); err != nil {
+		t.Errorf("expected mariadb-dump allowed: %v", err)
+	}
+	if err := ValidateDumpBin("mongo", "mongodump"); err != nil {
+		t.Errorf("expected mongodump allowed: %v", err)
+	}
+	for _, tc := range [][2]string{
+		{"postgres", "/bin/sh"},
+		{"mysql", "/usr/bin/curl"},
+		{"mongo", "../pg_dump"},
+		{"postgres", "/usr/bin/mysqldump"},
+	} {
+		if err := ValidateDumpBin(tc[0], tc[1]); err == nil {
+			t.Errorf("ValidateDumpBin(%q, %q) expected error, got nil", tc[0], tc[1])
+		}
+	}
+
+	// Database name validation & mysqldump '--' separator
+	if err := ValidateDatabaseName("--result-file=/tmp/pwn"); err == nil {
+		t.Error("expected leading '-' db name to be rejected")
+	}
+	if err := ValidateDatabaseName("app_prod"); err != nil {
+		t.Errorf("expected normal db name allowed: %v", err)
+	}
+	args := BuildMySQLArgs("/tmp/x.cnf", "mydb")
+	if len(args) < 2 || args[len(args)-2] != "--" || args[len(args)-1] != "mydb" {
+		t.Errorf("expected '--' separator before db name in BuildMySQLArgs, got %v", args)
+	}
+
+	// Remote cache path confinement
+	cleaned, warns := SanitizeRemoteCachePaths(EnvMap{
+		"NGINX_CONFIG_DIR": "/opt/auto-backup",
+		"BACKUP_DIR":       "/etc",
+		"LOG_FILE":         "/etc/shadow",
+		"POSTGRES_HOST":    "127.0.0.1",
+	})
+	if len(warns) != 3 {
+		t.Errorf("expected 3 path warnings, got %v", warns)
+	}
+	for _, k := range []string{"NGINX_CONFIG_DIR", "BACKUP_DIR", "LOG_FILE"} {
+		if _, ok := cleaned[k]; ok {
+			t.Errorf("expected unsafe remote %s to be stripped", k)
+		}
+	}
+	safeCleaned, safeWarns := SanitizeRemoteCachePaths(EnvMap{
+		"NGINX_CONFIG_DIR": "/etc/nginx",
+		"BACKUP_DIR":       "/opt/auto-backup/dumps",
+		"LOG_FILE":         "/var/log/auto-backup.log",
+	})
+	if len(safeWarns) != 0 || safeCleaned["NGINX_CONFIG_DIR"] != "/etc/nginx" {
+		t.Errorf("expected safe default paths preserved, got warns=%v cleaned=%v", safeWarns, safeCleaned)
+	}
+
+	// Secret collection & redaction
+	secrets := CollectSecrets(EnvMap{
+		"MONGO_URI":       "mongodb://u:supersecret@127.0.0.1:27017",
+		"GSHEET_SYNC_URL": "https://script.google.com/macros/s/SECRET_DEPLOY/exec",
+		"POSTGRES_HOST":   "127.0.0.1",
+	})
+	redacted := RedactSecrets("failed connecting to mongodb://u:supersecret@127.0.0.1:27017 and https://script.google.com/macros/s/SECRET_DEPLOY/exec", secrets)
+	if strings.Contains(redacted, "supersecret") || strings.Contains(redacted, "SECRET_DEPLOY") {
+		t.Errorf("secrets leaked after RedactSecrets: %q", redacted)
+	}
+}

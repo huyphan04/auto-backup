@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 
@@ -18,14 +19,50 @@ const (
 	discordMaxFieldLen  = 1000
 )
 
+var allowedDiscordHosts = map[string]bool{
+	"discord.com":        true,
+	"discordapp.com":     true,
+	"ptb.discord.com":    true,
+	"canary.discord.com": true,
+}
+
 type DiscordNotifier struct {
-	httpClient *http.Client
+	httpClient  *http.Client
+	allowAnyURL bool
 }
 
 func NewDiscord() *DiscordNotifier {
 	return &DiscordNotifier{
 		httpClient: &http.Client{Timeout: 15 * time.Second},
 	}
+}
+
+// NewDiscordWithAllowAnyURL permits non-Discord/HTTP webhook URLs for local tests.
+func NewDiscordWithAllowAnyURL() *DiscordNotifier {
+	return &DiscordNotifier{
+		httpClient:  &http.Client{Timeout: 15 * time.Second},
+		allowAnyURL: true,
+	}
+}
+
+func (d *DiscordNotifier) validateWebhookURL(rawURL string) error {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Host == "" {
+		return fmt.Errorf("invalid DISCORD_WEBHOOK_URL")
+	}
+	if d.allowAnyURL {
+		if !strings.EqualFold(parsed.Scheme, "https") && !strings.EqualFold(parsed.Scheme, "http") {
+			return fmt.Errorf("DISCORD_WEBHOOK_URL must use http:// or https://")
+		}
+		return nil
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") {
+		return fmt.Errorf("DISCORD_WEBHOOK_URL must use https://")
+	}
+	if !allowedDiscordHosts[strings.ToLower(parsed.Hostname())] {
+		return fmt.Errorf("DISCORD_WEBHOOK_URL host %q is not an allowed Discord webhook host", parsed.Hostname())
+	}
+	return nil
 }
 
 func (d *DiscordNotifier) Name() string {
@@ -57,6 +94,9 @@ func (d *DiscordNotifier) Notify(env domain.EnvMap, report domain.BackupReport) 
 	webhookURL := strings.TrimSpace(env.Get("DISCORD_WEBHOOK_URL"))
 	if webhookURL == "" {
 		return fmt.Errorf("DISCORD_WEBHOOK_URL is required when DISCORD_ENABLED=true")
+	}
+	if err := d.validateWebhookURL(webhookURL); err != nil {
+		return err
 	}
 
 	title := "✅ Backup Thành Công"

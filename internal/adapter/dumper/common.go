@@ -188,7 +188,7 @@ func filterDiscoveredDBs(discovered, explicit []string, isSystem func(string) bo
 	var out []string
 	for _, raw := range discovered {
 		name := strings.TrimSpace(raw)
-		if name == "" || isSystem(name) || seen[name] {
+		if name == "" || isSystem(name) || seen[name] || domain.ValidateDatabaseName(name) != nil {
 			continue
 		}
 		seen[name] = true
@@ -196,7 +196,7 @@ func filterDiscoveredDBs(discovered, explicit []string, isSystem func(string) bo
 	}
 	for _, raw := range explicit {
 		name := strings.TrimSpace(raw)
-		if name == "" || seen[name] {
+		if name == "" || seen[name] || domain.ValidateDatabaseName(name) != nil {
 			continue
 		}
 		seen[name] = true

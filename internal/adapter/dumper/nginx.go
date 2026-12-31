@@ -36,7 +36,7 @@ func (d *NginxDumper) dumpDir(req domain.DumpRequest, log usecase.Logger) (strin
 		return "", fmt.Errorf("nginx config path %s is not a directory", configDir)
 	}
 
-	if err := os.MkdirAll(req.BackupDir, 0o755); err != nil {
+	if err := os.MkdirAll(req.BackupDir, 0o700); err != nil {
 		return "", fmt.Errorf("failed to create backup dir %s: %w", req.BackupDir, err)
 	}
 

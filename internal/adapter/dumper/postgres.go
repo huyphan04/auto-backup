@@ -48,7 +48,7 @@ func (d *PostgresDumper) Dump(req domain.DumpRequest, log usecase.Logger) []usec
 		instances = []domain.PostgresInstance{domain.PrimaryPostgresInstance(req.Env)}
 	}
 
-	if err := os.MkdirAll(req.BackupDir, 0o755); err != nil {
+	if err := os.MkdirAll(req.BackupDir, 0o700); err != nil {
 		return []usecase.DumpOutput{{
 			Target: "postgres",
 			Err:    fmt.Errorf("failed to create backup dir %s: %w", req.BackupDir, err),
@@ -60,6 +60,13 @@ func (d *PostgresDumper) Dump(req domain.DumpRequest, log usecase.Logger) []usec
 
 	for _, inst := range instances {
 		isSingleUnlabeled := len(instances) == 1 && inst.Index == 1 && inst.Tag == ""
+		if err := domain.ValidateDumpBin("postgres", inst.DumpBin); err != nil {
+			outputs = append(outputs, usecase.DumpOutput{
+				Target: domain.FormatTargetLabel("postgres", inst.Tag, "", isSingleUnlabeled),
+				Err:    err,
+			})
+			continue
+		}
 		if !inst.Wildcard && len(inst.Databases) == 0 {
 			dbKey := domain.InstanceKey("POSTGRES", inst.Index, "DATABASE")
 			outputs = append(outputs, usecase.DumpOutput{
@@ -92,6 +99,10 @@ func (d *PostgresDumper) Dump(req domain.DumpRequest, log usecase.Logger) []usec
 		for _, pgDB := range dbs {
 			legacySingle := isSingleUnlabeled && !inst.Wildcard && len(dbs) == 1
 			target := domain.FormatTargetLabel("postgres", inst.Tag, pgDB, legacySingle)
+			if err := domain.ValidateDatabaseName(pgDB); err != nil {
+				outputs = append(outputs, usecase.DumpOutput{Target: target, Err: err})
+				continue
+			}
 			project, fileName := "", domain.BackupFileName(req.BaseName, "postgres", req.Timestamp, ".sql.gz")
 			if !legacySingle {
 				project = domain.ResolveProject(inst.Label, inst.Tag, pgDB)

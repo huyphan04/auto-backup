@@ -21,22 +21,6 @@ func NewSystemdInstaller(store usecase.EnvStore) *SystemdInstaller {
 	return &SystemdInstaller{store: store}
 }
 
-func (s *SystemdInstaller) envValueFromInstalled(key, def string) string {
-	for _, f := range []string{
-		filepath.Join(domain.DefaultInstallDir, ".env.cache"),
-		filepath.Join(domain.DefaultInstallDir, ".env"),
-	} {
-		m, err := s.store.Read(f)
-		if err != nil {
-			continue
-		}
-		if v := strings.TrimSpace(m.Get(key)); v != "" {
-			return v
-		}
-	}
-	return def
-}
-
 func commandExists(name string) bool {
 	_, err := exec.LookPath(name)
 	return err == nil
@@ -186,14 +170,20 @@ func (s *SystemdInstaller) Install(dryRun bool, out io.Writer) error {
 
 	// Step 2: directories.
 	fmt.Fprintln(out, ">> Creating directories...")
+	if err := os.MkdirAll(domain.DefaultInstallDir, 0o755); err != nil {
+		return fmt.Errorf("mkdir %s failed: %w", domain.DefaultInstallDir, err)
+	}
 	dumpsDir := filepath.Join(domain.DefaultInstallDir, "dumps")
-	if err := os.MkdirAll(dumpsDir, 0o755); err != nil {
+	if err := os.MkdirAll(dumpsDir, 0o700); err != nil {
 		return fmt.Errorf("mkdir %s failed: %w", dumpsDir, err)
+	}
+	if err := os.Chmod(dumpsDir, 0o700); err != nil {
+		return fmt.Errorf("chmod %s failed: %w", dumpsDir, err)
 	}
 
 	// Step 3: log file.
 	fmt.Fprintln(out, ">> Creating log file with correct permissions...")
-	f, err := os.OpenFile(domain.DefaultLogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o664)
+	f, err := os.OpenFile(domain.DefaultLogFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
 	if err != nil {
 		return fmt.Errorf("failed to create %s: %w", domain.DefaultLogFile, err)
 	}
@@ -201,7 +191,7 @@ func (s *SystemdInstaller) Install(dryRun bool, out io.Writer) error {
 	if err := chownByUser(domain.DefaultLogFile, domain.DefaultUser); err != nil {
 		return err
 	}
-	if err := os.Chmod(domain.DefaultLogFile, 0o664); err != nil {
+	if err := os.Chmod(domain.DefaultLogFile, 0o640); err != nil {
 		return err
 	}
 
@@ -241,24 +231,53 @@ func (s *SystemdInstaller) Install(dryRun bool, out io.Writer) error {
 	_ = os.Chmod(targetEnv, 0o600)
 
 	fmt.Fprintln(out, ">> Setting ownership...")
-	if err := chownRecursive(domain.DefaultInstallDir, domain.DefaultUser); err != nil {
+	// Keep install directory and binary owned by root so backup_user cannot
+	// tamper with the binary or .install-manifest executed/read under sudo.
+	if err := chownRoot(domain.DefaultInstallDir); err != nil {
 		return err
 	}
+	if err := os.Chmod(domain.DefaultInstallDir, 0o755); err != nil {
+		return err
+	}
+	if err := chownRoot(targetBin); err != nil {
+		return err
+	}
+	if err := os.Chmod(targetBin, 0o755); err != nil {
+		return err
+	}
+	if err := chownRecursive(dumpsDir, domain.DefaultUser); err != nil {
+		return err
+	}
+	if err := chownByUser(targetEnv, domain.DefaultUser); err != nil {
+		return err
+	}
+	for _, cacheFile := range []string{".env.cache", ".env.cache.bak"} {
+		p := filepath.Join(domain.DefaultInstallDir, cacheFile)
+		if _, err := os.Stat(p); err == nil {
+			_ = chownByUser(p, domain.DefaultUser)
+			_ = os.Chmod(p, 0o600)
+		}
+	}
 
-	// Step 5: install manifest.
+	// Step 5: install manifest (root-owned, read-only for non-root).
 	fmt.Fprintln(out, ">> Writing install manifest...")
 	manifestPath := filepath.Join(domain.DefaultInstallDir, ".install-manifest")
 	manifestContent := domain.RenderInstallManifest(
 		domain.DefaultInstallDir,
-		s.envValueFromInstalled("BACKUP_DIR", dumpsDir),
-		s.envValueFromInstalled("LOG_FILE", domain.DefaultLogFile),
+		dumpsDir,
+		domain.DefaultLogFile,
 		domain.DefaultUser,
 		domain.DefaultUnitName,
 	)
 	if _, err := s.store.WriteAtomic(manifestPath, []byte(manifestContent), 0o644, false); err != nil {
 		return err
 	}
-	_ = chownByUser(manifestPath, domain.DefaultUser)
+	if err := chownRoot(manifestPath); err != nil {
+		return err
+	}
+	if err := os.Chmod(manifestPath, 0o644); err != nil {
+		return err
+	}
 
 	// Step 6: systemd units.
 	fmt.Fprintln(out, ">> Installing systemd units...")

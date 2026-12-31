@@ -2,6 +2,7 @@ package domain
 
 import (
 	"fmt"
+	"path"
 	"regexp"
 	"sort"
 	"strings"
@@ -56,6 +57,9 @@ func MergeEnv(layers ...EnvMap) EnvMap {
 
 func IsSheetOnlyKey(key string) bool {
 	upper := strings.ToUpper(strings.TrimSpace(key))
+	if upper == "NGINX_CONFIG_DIR" {
+		return false
+	}
 	if sheetOnlyKeys[upper] {
 		return true
 	}
@@ -194,4 +198,80 @@ func FirstNonEmpty(vals ...string) string {
 		}
 	}
 	return ""
+}
+
+func isWithinUnixBase(raw, base string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "/") || strings.Contains(trimmed, `\`) {
+		return false
+	}
+	for _, seg := range strings.Split(trimmed, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	clean := path.Clean(trimmed)
+	cleanBase := path.Clean(base)
+	return clean == cleanBase || strings.HasPrefix(clean, cleanBase+"/")
+}
+
+// SanitizeRemoteCachePaths drops host-filesystem path keys from remote-synced
+// cacheEnv when they point outside their safe default directories. Admins who
+// need non-standard host paths should declare them in local .env instead.
+func SanitizeRemoteCachePaths(cacheEnv EnvMap) (EnvMap, []string) {
+	cleaned := make(EnvMap, len(cacheEnv))
+	for k, v := range cacheEnv {
+		cleaned[k] = v
+	}
+	var warnings []string
+
+	if v := strings.TrimSpace(cleaned["NGINX_CONFIG_DIR"]); v != "" {
+		if !isWithinUnixBase(v, "/etc/nginx") {
+			delete(cleaned, "NGINX_CONFIG_DIR")
+			warnings = append(warnings, fmt.Sprintf("ignored unsafe remote NGINX_CONFIG_DIR %q (must be under /etc/nginx; set in local .env to override)", v))
+		}
+	}
+	if v := strings.TrimSpace(cleaned["BACKUP_DIR"]); v != "" {
+		if !isWithinUnixBase(v, DefaultInstallDir) {
+			delete(cleaned, "BACKUP_DIR")
+			warnings = append(warnings, fmt.Sprintf("ignored unsafe remote BACKUP_DIR %q (must be under %s; set in local .env to override)", v, DefaultInstallDir))
+		}
+	}
+	if v := strings.TrimSpace(cleaned["LOG_FILE"]); v != "" {
+		if !isWithinUnixBase(v, "/var/log") || path.Clean(v) == "/var/log" {
+			delete(cleaned, "LOG_FILE")
+			warnings = append(warnings, fmt.Sprintf("ignored unsafe remote LOG_FILE %q (must be under /var/log; set in local .env to override)", v))
+		}
+	}
+	return cleaned, warnings
+}
+
+// CollectSecrets returns unique non-empty secret values from env sorted longest-first.
+func CollectSecrets(env EnvMap) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for k, v := range env {
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		if IsSensitiveKey(k) || strings.EqualFold(k, "GSHEET_SYNC_URL") {
+			seen[trimmed] = true
+			out = append(out, trimmed)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return len(out[i]) > len(out[j])
+	})
+	return out
+}
+
+func RedactSecrets(msg string, secrets []string) string {
+	out := msg
+	for _, s := range secrets {
+		if s != "" {
+			out = strings.ReplaceAll(out, s, "***")
+		}
+	}
+	return out
 }

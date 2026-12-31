@@ -7,18 +7,82 @@ import (
 	"io/fs"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"auto-backup/internal/domain"
 )
 
+var (
+	validUnitNameRe    = regexp.MustCompile(`^[A-Za-z0-9@._-]+$`)
+	validServiceUserRe = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,31}$`)
+)
+
+func ValidateInstallDir(dir string) error {
+	trimmed := strings.TrimSpace(dir)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "/") {
+		return fmt.Errorf("invalid install dir %q: must be an absolute path under /opt", dir)
+	}
+	clean := path.Clean(trimmed)
+	if path.Dir(clean) != "/opt" {
+		return fmt.Errorf("invalid install dir %q: must be a direct child of /opt", dir)
+	}
+	base := path.Base(clean)
+	if base == "" || base == "." || base == ".." || base == "/" {
+		return fmt.Errorf("invalid install dir %q", dir)
+	}
+	return nil
+}
+
+func ValidateLogFile(logPath string) error {
+	trimmed := strings.TrimSpace(logPath)
+	if trimmed == "" {
+		return nil
+	}
+	if !strings.HasPrefix(trimmed, "/") {
+		return fmt.Errorf("invalid log file %q: must be an absolute path under /var/log", logPath)
+	}
+	clean := path.Clean(trimmed)
+	if !strings.HasPrefix(clean, "/var/log/") || clean == "/var/log" {
+		return fmt.Errorf("invalid log file %q: must be inside /var/log", logPath)
+	}
+	return nil
+}
+
+func ValidateUnitName(unit, expectedSuffix string) error {
+	trimmed := strings.TrimSpace(unit)
+	if trimmed == "" || strings.ContainsAny(trimmed, `/\`) || strings.Contains(trimmed, "..") {
+		return fmt.Errorf("invalid systemd unit name %q", unit)
+	}
+	if !strings.HasSuffix(trimmed, expectedSuffix) || !validUnitNameRe.MatchString(trimmed) {
+		return fmt.Errorf("invalid systemd unit name %q (expected *%s)", unit, expectedSuffix)
+	}
+	return nil
+}
+
+func ValidateServiceUser(user string) error {
+	trimmed := strings.TrimSpace(user)
+	if trimmed == "" {
+		return nil
+	}
+	if trimmed == "root" || !validServiceUserRe.MatchString(trimmed) {
+		return fmt.Errorf("invalid service user %q", user)
+	}
+	return nil
+}
+
 func (s *SystemdInstaller) discoverInstallations(out io.Writer) []domain.Installation {
 	var found []domain.Installation
 
-	// 1. Discover via /opt/*/.install-manifest.
+	// 1. Discover via /opt/*/.install-manifest (only trust root-owned, non-world-writable manifests).
 	matches, _ := filepath.Glob("/opt/*/.install-manifest")
 	for _, manifest := range matches {
+		if !isRootOwnedSecureFile(manifest) {
+			fmt.Fprintf(out, ">> WARNING: skipping untrusted manifest %s (must be root-owned regular file without group/other write)\n", manifest)
+			continue
+		}
 		m, err := s.store.Read(manifest)
 		if err != nil {
 			continue
@@ -32,10 +96,32 @@ func (s *SystemdInstaller) discoverInstallations(out io.Writer) []domain.Install
 		if tmr == "" {
 			tmr = strings.TrimSuffix(svc, ".service") + ".timer"
 		}
+		logFile := strings.TrimSpace(m.Get("LOG_FILE"))
+		svcUser := strings.TrimSpace(m.Get("SERVICE_USER"))
+		if err := ValidateInstallDir(dir); err != nil {
+			fmt.Fprintf(out, ">> WARNING: skipping manifest %s: %v\n", manifest, err)
+			continue
+		}
+		if err := ValidateUnitName(svc, ".service"); err != nil {
+			fmt.Fprintf(out, ">> WARNING: skipping manifest %s: %v\n", manifest, err)
+			continue
+		}
+		if err := ValidateUnitName(tmr, ".timer"); err != nil {
+			fmt.Fprintf(out, ">> WARNING: skipping manifest %s: %v\n", manifest, err)
+			continue
+		}
+		if err := ValidateLogFile(logFile); err != nil {
+			fmt.Fprintf(out, ">> WARNING: ignoring unsafe LOG_FILE in %s: %v\n", manifest, err)
+			logFile = ""
+		}
+		if err := ValidateServiceUser(svcUser); err != nil {
+			fmt.Fprintf(out, ">> WARNING: ignoring unsafe SERVICE_USER in %s: %v\n", manifest, err)
+			svcUser = ""
+		}
 		found = append(found, domain.Installation{
-			InstallDir:  dir,
-			LogFile:     strings.TrimSpace(m.Get("LOG_FILE")),
-			ServiceUser: strings.TrimSpace(m.Get("SERVICE_USER")),
+			InstallDir:  path.Clean(dir),
+			LogFile:     logFile,
+			ServiceUser: svcUser,
 			UnitService: svc,
 			UnitTimer:   tmr,
 		})
@@ -73,20 +159,29 @@ func (s *SystemdInstaller) discoverInstallations(out io.Writer) []domain.Install
 		}
 
 		unitService := filepath.Base(unitPath)
+		if err := ValidateInstallDir(dir); err != nil {
+			continue
+		}
+		if err := ValidateUnitName(unitService, ".service"); err != nil {
+			continue
+		}
 		var logFile string
-		for _, ef := range []string{filepath.Join(dir, ".env.cache"), filepath.Join(dir, ".env")} {
-			if m, err := s.store.Read(ef); err == nil {
-				if v := strings.TrimSpace(m.Get("LOG_FILE")); v != "" {
-					logFile = v
-					break
-				}
+		// Never read LOG_FILE from remote-synced .env.cache for root deletion; only check local .env.
+		if m, err := s.store.Read(filepath.Join(dir, ".env")); err == nil {
+			if v := strings.TrimSpace(m.Get("LOG_FILE")); v != "" && ValidateLogFile(v) == nil {
+				logFile = path.Clean(v)
 			}
 		}
 		if logFile == "" {
 			guess := fmt.Sprintf("/var/log/%s.log", filepath.Base(dir))
-			if _, err := os.Stat(guess); err == nil {
-				logFile = guess
+			if ValidateLogFile(guess) == nil {
+				if _, err := os.Stat(guess); err == nil {
+					logFile = guess
+				}
 			}
+		}
+		if err := ValidateServiceUser(svcUser); err != nil {
+			svcUser = ""
 		}
 
 		found = append(found, domain.Installation{
@@ -177,25 +272,33 @@ func (s *SystemdInstaller) Uninstall(purge, assumeYes bool, in io.Reader, out io
 		}
 
 		fmt.Fprintln(out, ">> Removing systemd unit files...")
-		_ = os.Remove(filepath.Join(domain.SystemdUnitDir, inst.UnitService))
-		_ = os.Remove(filepath.Join(domain.SystemdUnitDir, inst.UnitTimer))
+		if ValidateUnitName(inst.UnitService, ".service") == nil {
+			_ = os.Remove(filepath.Join(domain.SystemdUnitDir, inst.UnitService))
+		}
+		if ValidateUnitName(inst.UnitTimer, ".timer") == nil {
+			_ = os.Remove(filepath.Join(domain.SystemdUnitDir, inst.UnitTimer))
+		}
 
 		if purge {
-			if info, err := os.Stat(inst.InstallDir); err == nil && info.IsDir() {
+			if err := ValidateInstallDir(inst.InstallDir); err != nil {
+				fmt.Fprintf(out, "   WARNING: refusing to remove unsafe install directory %q: %v\n", inst.InstallDir, err)
+			} else if linfo, err := os.Lstat(inst.InstallDir); err == nil && linfo.IsDir() && linfo.Mode()&os.ModeSymlink == 0 {
 				fmt.Fprintf(out, ">> Removing install directory %s...\n", inst.InstallDir)
 				if err := os.RemoveAll(inst.InstallDir); err != nil {
 					fmt.Fprintf(out, "   WARNING: failed to remove %s: %v\n", inst.InstallDir, err)
 				}
 			} else {
-				fmt.Fprintf(out, "   (install directory %s already gone)\n", inst.InstallDir)
+				fmt.Fprintf(out, "   (install directory %s already gone or not a real directory)\n", inst.InstallDir)
 			}
 			if inst.LogFile != "" {
-				if _, err := os.Stat(inst.LogFile); err == nil {
+				if err := ValidateLogFile(inst.LogFile); err != nil {
+					fmt.Fprintf(out, "   WARNING: refusing to remove unsafe log file %q: %v\n", inst.LogFile, err)
+				} else if linfo, err := os.Lstat(inst.LogFile); err == nil && linfo.Mode().IsRegular() {
 					fmt.Fprintf(out, ">> Removing log file %s...\n", inst.LogFile)
 					_ = os.Remove(inst.LogFile)
 				}
 			}
-			if inst.ServiceUser != "" && !usersSeen[inst.ServiceUser] {
+			if inst.ServiceUser != "" && ValidateServiceUser(inst.ServiceUser) == nil && !usersSeen[inst.ServiceUser] {
 				usersSeen[inst.ServiceUser] = true
 				usersToDelete = append(usersToDelete, inst.ServiceUser)
 			}

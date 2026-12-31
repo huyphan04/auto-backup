@@ -145,7 +145,7 @@ func (d *MongoDumper) Dump(req domain.DumpRequest, log usecase.Logger) []usecase
 		instances = []domain.MongoInstance{domain.PrimaryMongoInstance(req.Env)}
 	}
 
-	if err := os.MkdirAll(req.BackupDir, 0o755); err != nil {
+	if err := os.MkdirAll(req.BackupDir, 0o700); err != nil {
 		return []usecase.DumpOutput{{
 			Target: "mongo",
 			Err:    fmt.Errorf("failed to create backup dir %s: %w", req.BackupDir, err),
@@ -158,6 +158,10 @@ func (d *MongoDumper) Dump(req domain.DumpRequest, log usecase.Logger) []usecase
 	for _, inst := range instances {
 		isSingleUnlabeled := len(instances) == 1 && inst.Index == 1 && inst.Tag == ""
 		instTarget := domain.FormatTargetLabel("mongo", inst.Tag, "", isSingleUnlabeled)
+		if err := domain.ValidateDumpBin("mongo", inst.DumpBin); err != nil {
+			outputs = append(outputs, usecase.DumpOutput{Target: instTarget, Err: err})
+			continue
+		}
 
 		cfgFile, err := WriteMongoConfigFile(inst.URI, inst.Pass)
 		if err != nil {
@@ -217,6 +221,10 @@ func (d *MongoDumper) Dump(req domain.DumpRequest, log usecase.Logger) []usecase
 		for _, db := range dbs {
 			legacySingle := isSingleUnlabeled && !inst.Wildcard && len(dbs) == 1
 			target := domain.FormatTargetLabel("mongo", inst.Tag, db, legacySingle)
+			if err := domain.ValidateDatabaseName(db); err != nil {
+				outputs = append(outputs, usecase.DumpOutput{Target: target, Err: err})
+				continue
+			}
 			project, fileName := "", domain.BackupFileName(req.BaseName, "mongo", req.Timestamp, ".archive.gz")
 			if !legacySingle {
 				project = domain.ResolveProject(inst.Label, inst.Tag, db)

@@ -81,6 +81,29 @@ func (b *BackupService) resolveServerIP(env domain.EnvMap) string {
 	return domain.FirstNonEmpty(env.Get("SERVER_IP"), "unknown")
 }
 
+func mergeRuntimeEnv(baseEnv, cacheEnv domain.EnvMap) (domain.EnvMap, []string) {
+	safeCache, pathWarnings := domain.SanitizeRemoteCachePaths(cacheEnv)
+	env := domain.MergeEnv(baseEnv, safeCache)
+	// Local host-path overrides in .env / process env always win over remote sheet paths.
+	for _, hostKey := range []string{"BACKUP_DIR", "LOG_FILE", "NGINX_CONFIG_DIR"} {
+		if v := strings.TrimSpace(baseEnv.Get(hostKey)); v != "" {
+			env[hostKey] = v
+		}
+	}
+	return env, pathWarnings
+}
+
+func redactSlice(items []string, secrets []string) []string {
+	if len(items) == 0 || len(secrets) == 0 {
+		return items
+	}
+	out := make([]string, len(items))
+	for i, s := range items {
+		out[i] = domain.RedactSecrets(s, secrets)
+	}
+	return out
+}
+
 func (b *BackupService) buildReport(
 	env domain.EnvMap,
 	baseName string,
@@ -99,6 +122,7 @@ func (b *BackupService) buildReport(
 	if len(failures) > 0 {
 		status = domain.BackupStatusFailed
 	}
+	secrets := domain.CollectSecrets(env)
 	return domain.BackupReport{
 		Status:     status,
 		ServerName: domain.ResolveServerLabel(env, baseName),
@@ -109,8 +133,8 @@ func (b *BackupService) buildReport(
 		Duration:   dur,
 		Artifacts:  artifacts,
 		Targets:    targets,
-		Warnings:   warnings,
-		Errors:     failures,
+		Warnings:   redactSlice(warnings, secrets),
+		Errors:     redactSlice(failures, secrets),
 	}
 }
 
@@ -180,10 +204,13 @@ func (b *BackupService) BackupOnly(opts BackupOptions) (*BackupResult, error) {
 	}
 
 	cacheEnv, _ := b.store.Read(opts.CacheFile)
-	env := domain.MergeEnv(baseEnv, cacheEnv)
+	env, pathWarnings := mergeRuntimeEnv(baseEnv, cacheEnv)
 
 	log, logWarning := b.logRes.Resolve(env)
 	logIgnoredLocalKeys(log, ignored)
+	for _, w := range pathWarnings {
+		log.Log("run", "WARNING: "+w)
+	}
 	if logWarning != "" {
 		log.Log("run", "WARNING: "+logWarning)
 	}
@@ -253,13 +280,18 @@ func (b *BackupService) RunCycle(opts CycleOptions) error {
 	}
 
 	cacheEnv, _ := b.store.Read(opts.CacheFile)
-	env := domain.MergeEnv(baseEnv, cacheEnv)
+	env, pathWarnings := mergeRuntimeEnv(baseEnv, cacheEnv)
+	secrets := domain.CollectSecrets(env)
 
 	log, logWarning := b.logRes.Resolve(env)
 	log.Log("run", "=== Backup cycle started ===")
 	logIgnoredLocalKeys(log, ignored)
 
 	var warnings []string
+	for _, w := range pathWarnings {
+		log.Log("run", "WARNING: "+w)
+		warnings = append(warnings, w)
+	}
 	if syncWarning != "" {
 		log.Log("run", "WARNING: "+syncWarning)
 		warnings = append(warnings, syncWarning)
@@ -306,8 +338,9 @@ func (b *BackupService) RunCycle(opts CycleOptions) error {
 				target = name
 			}
 			if out.Err != nil {
-				log.Log("run", fmt.Sprintf("ERROR: %s backup failed: %v", target, out.Err))
-				failures = append(failures, fmt.Sprintf("%s: %v", target, out.Err))
+				safeErr := domain.RedactSecrets(out.Err.Error(), secrets)
+				log.Log("run", fmt.Sprintf("ERROR: %s backup failed: %s", target, safeErr))
+				failures = append(failures, fmt.Sprintf("%s: %s", target, safeErr))
 				continue
 			}
 			dumpFile := out.FilePath
@@ -370,7 +403,7 @@ func (b *BackupService) RunCycle(opts CycleOptions) error {
 	b.dispatchNotifications(env, report, log)
 
 	if len(failures) > 0 {
-		msg := strings.Join(failures, "; ")
+		msg := domain.RedactSecrets(strings.Join(failures, "; "), secrets)
 		log.Log("run", fmt.Sprintf("ERROR: backup cycle completed with failures: %s", msg))
 		log.Log("run", "=== Backup cycle finished with errors ===")
 		return fmt.Errorf("backup cycle failed: %s", msg)

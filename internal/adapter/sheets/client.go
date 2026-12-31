@@ -6,18 +6,42 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
 
 type Client struct {
-	httpClient *http.Client
+	httpClient        *http.Client
+	allowInsecureHTTP bool
 }
 
 func NewClient() *Client {
 	return &Client{
 		httpClient: &http.Client{Timeout: 30 * time.Second},
 	}
+}
+
+// NewInsecureClientForTest returns a client that permits http:// URLs for local tests.
+func NewInsecureClientForTest() *Client {
+	return &Client{
+		httpClient:        &http.Client{Timeout: 30 * time.Second},
+		allowInsecureHTTP: true,
+	}
+}
+
+func (c *Client) validateURL(rawURL string) error {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || parsed.Host == "" {
+		return fmt.Errorf("invalid GSHEET_SYNC_URL")
+	}
+	if !c.allowInsecureHTTP && !strings.EqualFold(parsed.Scheme, "https") {
+		return fmt.Errorf("GSHEET_SYNC_URL must use https://")
+	}
+	if c.allowInsecureHTTP && !strings.EqualFold(parsed.Scheme, "https") && !strings.EqualFold(parsed.Scheme, "http") {
+		return fmt.Errorf("GSHEET_SYNC_URL must use http:// or https://")
+	}
+	return nil
 }
 
 func (c *Client) ListProjects(url, clientID, token string) ([]string, error) {
@@ -46,7 +70,11 @@ func (c *Client) GetProjectEnv(url, clientID, token, worksheet string) (map[stri
 	return rawEnv, nil
 }
 
-func (c *Client) fetch(url, clientID, token string, payload map[string]any) (map[string]any, error) {
+func (c *Client) fetch(rawURL, clientID, token string, payload map[string]any) (map[string]any, error) {
+	if err := c.validateURL(rawURL); err != nil {
+		return nil, err
+	}
+
 	bodyMap := make(map[string]any, len(payload)+2)
 	for k, v := range payload {
 		bodyMap[k] = v
@@ -59,13 +87,13 @@ func (c *Client) fetch(url, clientID, token string, payload map[string]any) (map
 		return nil, err
 	}
 
-	resp, err := c.httpClient.Post(url, "application/json", bytes.NewReader(bodyBytes))
+	resp, err := c.httpClient.Post(rawURL, "application/json", bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 
-	respBytes, err := io.ReadAll(resp.Body)
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if err != nil {
 		return nil, err
 	}

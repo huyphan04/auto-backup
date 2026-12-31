@@ -43,7 +43,7 @@ func (c *Client) getAccessToken(env domain.EnvMap) (string, error) {
 		return "", fmt.Errorf("TENANT_ID, CLIENT_ID, and CLIENT_SECRET are required")
 	}
 
-	tokenURL := fmt.Sprintf("%s/%s/oauth2/v2.0/token", c.loginRoot, tenantID)
+	tokenURL := fmt.Sprintf("%s/%s/oauth2/v2.0/token", c.loginRoot, url.PathEscape(tenantID))
 	form := url.Values{}
 	form.Set("client_id", clientID)
 	form.Set("client_secret", clientSecret)
@@ -105,7 +105,27 @@ func (c *Client) getJSON(reqURL, token string) (map[string]any, error) {
 	return out, nil
 }
 
+func escapeRemotePath(remotePath string) (string, error) {
+	trimmed := strings.Trim(strings.TrimSpace(remotePath), "/")
+	if trimmed == "" {
+		return "", fmt.Errorf("remote path cannot be empty")
+	}
+	segs := strings.Split(trimmed, "/")
+	escaped := make([]string, 0, len(segs))
+	for _, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." {
+			return "", fmt.Errorf("invalid segment %q in remote path %q", seg, remotePath)
+		}
+		escaped = append(escaped, url.PathEscape(seg))
+	}
+	return strings.Join(escaped, "/"), nil
+}
+
 func (c *Client) uploadSmallFile(token, driveID, remotePath, filePath string) (map[string]any, error) {
+	escapedPath, err := escapeRemotePath(remotePath)
+	if err != nil {
+		return nil, err
+	}
 	f, err := os.Open(filePath)
 	if err != nil {
 		return nil, err
@@ -117,7 +137,7 @@ func (c *Client) uploadSmallFile(token, driveID, remotePath, filePath string) (m
 		return nil, err
 	}
 
-	putURL := fmt.Sprintf("%s/drives/%s/root:/%s:/content", c.graphRoot, driveID, remotePath)
+	putURL := fmt.Sprintf("%s/drives/%s/root:/%s:/content", c.graphRoot, url.PathEscape(driveID), escapedPath)
 	req, err := http.NewRequest(http.MethodPut, putURL, f)
 	if err != nil {
 		return nil, err
@@ -148,7 +168,11 @@ func (c *Client) uploadSmallFile(token, driveID, remotePath, filePath string) (m
 }
 
 func (c *Client) uploadLargeFile(token, driveID, remotePath, filePath string) (map[string]any, error) {
-	sessionURL := fmt.Sprintf("%s/drives/%s/root:/%s:/createUploadSession", c.graphRoot, driveID, remotePath)
+	escapedPath, err := escapeRemotePath(remotePath)
+	if err != nil {
+		return nil, err
+	}
+	sessionURL := fmt.Sprintf("%s/drives/%s/root:/%s:/createUploadSession", c.graphRoot, url.PathEscape(driveID), escapedPath)
 	payload, _ := json.Marshal(map[string]any{
 		"item": map[string]string{
 			"@microsoft.graph.conflictBehavior": "replace",
@@ -273,11 +297,15 @@ func (c *Client) ResolveSharePointDriveID(env domain.EnvMap, token string) (stri
 	if hostname == "" || sitePath == "" {
 		return "", fmt.Errorf("SHAREPOINT_HOSTNAME and SHAREPOINT_SITE_PATH are required when SharePoint upload is enabled")
 	}
-	if !strings.HasPrefix(sitePath, "/") {
-		sitePath = "/" + sitePath
+	if strings.ContainsAny(hostname, "/?# \t\r\n") {
+		return "", fmt.Errorf("invalid SHAREPOINT_HOSTNAME %q", hostname)
+	}
+	escapedSitePath, err := escapeRemotePath(sitePath)
+	if err != nil {
+		return "", fmt.Errorf("invalid SHAREPOINT_SITE_PATH: %w", err)
 	}
 
-	siteURL := fmt.Sprintf("%s/sites/%s:%s", c.graphRoot, hostname, sitePath)
+	siteURL := fmt.Sprintf("%s/sites/%s:/%s", c.graphRoot, url.PathEscape(hostname), escapedSitePath)
 	siteData, err := c.getJSON(siteURL, token)
 	if err != nil {
 		return "", err
@@ -287,7 +315,7 @@ func (c *Client) ResolveSharePointDriveID(env domain.EnvMap, token string) (stri
 		return "", fmt.Errorf("SharePoint site response missing id")
 	}
 
-	driveURL := fmt.Sprintf("%s/sites/%s/drive", c.graphRoot, siteID)
+	driveURL := fmt.Sprintf("%s/sites/%s/drive", c.graphRoot, url.PathEscape(siteID))
 	driveData, err := c.getJSON(driveURL, token)
 	if err != nil {
 		return "", err
@@ -308,7 +336,7 @@ func (c *Client) ResolveOneDriveDriveID(env domain.EnvMap, token string) (string
 		return "", fmt.Errorf("ONEDRIVE_USER (email/UPN of the tenant user) is required, or set ONEDRIVE_DRIVE_ID explicitly")
 	}
 
-	driveURL := fmt.Sprintf("%s/users/%s/drive", c.graphRoot, user)
+	driveURL := fmt.Sprintf("%s/users/%s/drive", c.graphRoot, url.PathEscape(user))
 	driveData, err := c.getJSON(driveURL, token)
 	if err != nil {
 		return "", err

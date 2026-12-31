@@ -96,3 +96,16 @@ func TestOneDriveUploadUsesProjectSubDir(t *testing.T) {
 		}
 	}
 }
+
+func TestEscapeRemotePathRejectsTraversal(t *testing.T) {
+	if _, err := escapeRemotePath("BACKUP/../secret/a.sql.gz"); err == nil {
+		t.Error("expected error for '..' segment in remote path")
+	}
+	got, err := escapeRemotePath("BACKUP SERVER/proj:1/file#1.sql.gz")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Contains(got, " ") || strings.Contains(got, "#") {
+		t.Errorf("expected URL-escaped segments, got %q", got)
+	}
+}

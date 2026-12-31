@@ -41,7 +41,7 @@ func TestDiscordNotifierSuccessAndFailure(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	n := NewDiscord()
+	n := NewDiscordWithAllowAnyURL()
 	env := domain.EnvMap{
 		"DISCORD_ENABLED":     "true",
 		"DISCORD_WEBHOOK_URL": srv.URL + "/api/webhooks/123/secret-webhook-tok",
@@ -135,7 +135,7 @@ func TestNotifiersRedactSecretsOnNetworkFailure(t *testing.T) {
 	closedSrv.Close()
 
 	secretWebhook := closedURL + "/api/webhooks/999/SUPER_SECRET_DISCORD_TOKEN"
-	dErr := NewDiscord().Notify(domain.EnvMap{
+	dErr := NewDiscordWithAllowAnyURL().Notify(domain.EnvMap{
 		"DISCORD_ENABLED":     "true",
 		"DISCORD_WEBHOOK_URL": secretWebhook,
 	}, sampleReport(domain.BackupStatusSuccess))
@@ -167,5 +167,24 @@ func TestHostIPResolver(t *testing.T) {
 	}
 	if got := r.ResolveServerIP(domain.EnvMap{}); strings.TrimSpace(got) == "" {
 		t.Error("expected non-empty fallback IP")
+	}
+}
+
+func TestDiscordNotifierRejectsInsecureAndNonDiscordURLs(t *testing.T) {
+	n := NewDiscord()
+	rep := sampleReport(domain.BackupStatusSuccess)
+
+	if err := n.Notify(domain.EnvMap{
+		"DISCORD_ENABLED":     "true",
+		"DISCORD_WEBHOOK_URL": "http://discord.com/api/webhooks/1/tok",
+	}, rep); err == nil || !strings.Contains(err.Error(), "https://") {
+		t.Errorf("expected https error, got: %v", err)
+	}
+
+	if err := n.Notify(domain.EnvMap{
+		"DISCORD_ENABLED":     "true",
+		"DISCORD_WEBHOOK_URL": "https://169.254.169.254/latest/meta-data",
+	}, rep); err == nil || !strings.Contains(err.Error(), "not an allowed Discord") {
+		t.Errorf("expected disallowed host error, got: %v", err)
 	}
 }

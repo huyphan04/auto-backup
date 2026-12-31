@@ -101,21 +101,23 @@ func writeFakeDumper(t *testing.T, dir, name, mode string) string {
 
 func TestRunContinuesAfterSourceFailureAndUsesSheetCreds(t *testing.T) {
 	dir := t.TempDir()
-	binDir := filepath.Join(dir, "bin")
+	binOK := filepath.Join(dir, "bin-ok")
+	binFail := filepath.Join(dir, "bin-fail")
+	binCheck := filepath.Join(dir, "bin-check")
 	backupDir := filepath.Join(dir, "dumps")
 	logPath := filepath.Join(dir, "backup.log")
-	_ = os.MkdirAll(binDir, 0o755)
+	_ = os.MkdirAll(binOK, 0o755)
+	_ = os.MkdirAll(binFail, 0o755)
+	_ = os.MkdirAll(binCheck, 0o755)
 	_ = os.MkdirAll(backupDir, 0o755)
 
-	pgFake := writeFakeDumper(t, binDir, "pg_dump", "ok")
-	mysqlFail := writeFakeDumper(t, binDir, "mysqldump_fail", "fail")
-	mysqlCheck := writeFakeDumper(t, binDir, "mysqldump_check", "check-mysql-pass")
-	mongoFake := writeFakeDumper(t, binDir, "mongodump", "ok")
+	pgFake := writeFakeDumper(t, binOK, "pg_dump", "ok")
+	mysqlFail := writeFakeDumper(t, binFail, "mysqldump", "fail")
+	mysqlCheck := writeFakeDumper(t, binCheck, "mysqldump", "check-mysql-pass")
+	mongoFake := writeFakeDumper(t, binOK, "mongodump", "ok")
 
 	sheetEnv := map[string]string{
 		"BACKUP_PROJECT_NAME": "demo",
-		"BACKUP_DIR":          backupDir,
-		"LOG_FILE":            logPath,
 		"SHAREPOINT_ENABLED":  "false",
 		"ONEDRIVE_ENABLED":    "false",
 		"POSTGRES_DATABASE":   "pgdb",
@@ -137,12 +139,12 @@ func TestRunContinuesAfterSourceFailureAndUsesSheetCreds(t *testing.T) {
 	envPath := filepath.Join(dir, ".env")
 	cachePath := filepath.Join(dir, ".env.cache")
 	_ = os.WriteFile(envPath, []byte(fmt.Sprintf(
-		"GSHEET_SYNC_URL=%s\nGSHEET_CLIENT_ID=c1\nGSHEET_SYNC_TOKEN=t1\nGSHEET_WORKSHEET=demo\nMYSQL_PASS=local-wrong\n",
-		srv.URL,
+		"GSHEET_SYNC_URL=%s\nGSHEET_CLIENT_ID=c1\nGSHEET_SYNC_TOKEN=t1\nGSHEET_WORKSHEET=demo\nBACKUP_DIR=%s\nLOG_FILE=%s\nMYSQL_PASS=local-wrong\n",
+		srv.URL, backupDir, logPath,
 	)), 0o600)
 
 	store := envfile.NewStore()
-	syncSvc := usecase.NewSyncService(store, sheets.NewClient())
+	syncSvc := usecase.NewSyncService(store, sheets.NewInsecureClientForTest())
 	svc := usecase.NewBackupService(store, envfile.NewLogResolver(time.Now), syncSvc, dumper.All(), nil, dumper.NewFSPruner(), nil, nil, time.Now)
 
 	// Sub-test 1: MySQL fails, Postgres and Mongo still succeed, no .tmp left.
@@ -187,7 +189,7 @@ func TestRunCycleDispatchesDiscordAndTelegramNotificationsAndIsolatesErrors(t *t
 	_ = os.MkdirAll(backupDir, 0o755)
 
 	pgFake := writeFakeDumper(t, binDir, "pg_dump", "ok")
-	mysqlFail := writeFakeDumper(t, binDir, "mysqldump_fail", "fail")
+	mysqlFail := writeFakeDumper(t, binDir, "mysqldump", "fail")
 
 	var discordBodies []string
 	discordFail := false
@@ -219,8 +221,6 @@ func TestRunCycleDispatchesDiscordAndTelegramNotificationsAndIsolatesErrors(t *t
 		"SERVER_NAME":         "vps-prod-01",
 		"SERVER_IP":           "203.0.113.10",
 		"BACKUP_PROJECT_NAME": "billing",
-		"BACKUP_DIR":          backupDir,
-		"LOG_FILE":            logPath,
 		"SHAREPOINT_ENABLED":  "false",
 		"ONEDRIVE_ENABLED":    "false",
 		"POSTGRES_DATABASE":   "billingdb",
@@ -243,8 +243,8 @@ func TestRunCycleDispatchesDiscordAndTelegramNotificationsAndIsolatesErrors(t *t
 	envPath := filepath.Join(dir, ".env")
 	cachePath := filepath.Join(dir, ".env.cache")
 	_ = os.WriteFile(envPath, []byte(fmt.Sprintf(
-		"GSHEET_SYNC_URL=%s\nGSHEET_CLIENT_ID=c1\nGSHEET_SYNC_TOKEN=t1\nGSHEET_WORKSHEET=billing\n",
-		sheetSrv.URL,
+		"GSHEET_SYNC_URL=%s\nGSHEET_CLIENT_ID=c1\nGSHEET_SYNC_TOKEN=t1\nGSHEET_WORKSHEET=billing\nBACKUP_DIR=%s\nLOG_FILE=%s\n",
+		sheetSrv.URL, backupDir, logPath,
 	)), 0o600)
 
 	fixedNow := time.Date(2026, 12, 30, 23, 30, 0, 0, time.UTC)
@@ -255,9 +255,9 @@ func TestRunCycleDispatchesDiscordAndTelegramNotificationsAndIsolatesErrors(t *t
 	}
 
 	store := envfile.NewStore()
-	syncSvc := usecase.NewSyncService(store, sheets.NewClient())
+	syncSvc := usecase.NewSyncService(store, sheets.NewInsecureClientForTest())
 	notifiers := []usecase.Notifier{
-		notifier.NewDiscord(),
+		notifier.NewDiscordWithAllowAnyURL(),
 		notifier.NewTelegramWithRoot(telegramSrv.URL),
 	}
 	svc := usecase.NewBackupService(
@@ -318,14 +318,16 @@ func TestRunCycleDispatchesDiscordAndTelegramNotificationsAndIsolatesErrors(t *t
 
 func TestRunCycleMultiContainerAndMultiDBPartialFailure(t *testing.T) {
 	dir := t.TempDir()
-	binDir := filepath.Join(dir, "bin")
+	binOK := filepath.Join(dir, "bin-ok")
+	binFail := filepath.Join(dir, "bin-fail")
 	backupDir := filepath.Join(dir, "dumps")
 	logPath := filepath.Join(dir, "backup.log")
-	_ = os.MkdirAll(binDir, 0o755)
+	_ = os.MkdirAll(binOK, 0o755)
+	_ = os.MkdirAll(binFail, 0o755)
 	_ = os.MkdirAll(backupDir, 0o755)
 
-	pgOK := writeFakeDumper(t, binDir, "pg_dump_ok", "ok")
-	pgFail := writeFakeDumper(t, binDir, "pg_dump_fail", "fail")
+	pgOK := writeFakeDumper(t, binOK, "pg_dump", "ok")
+	pgFail := writeFakeDumper(t, binFail, "pg_dump", "fail")
 
 	var discordBody string
 	discordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -345,8 +347,6 @@ func TestRunCycleMultiContainerAndMultiDBPartialFailure(t *testing.T) {
 		"SERVER_NAME":         "vps-docker-01",
 		"SERVER_IP":           "10.0.0.5",
 		"BACKUP_PROJECT_NAME": "vps-docker",
-		"BACKUP_DIR":          backupDir,
-		"LOG_FILE":            logPath,
 		"SHAREPOINT_ENABLED":  "false",
 		"ONEDRIVE_ENABLED":    "true",
 		// Container 1: 2 DBs (succeeds)
@@ -370,7 +370,6 @@ func TestRunCycleMultiContainerAndMultiDBPartialFailure(t *testing.T) {
 		"POSTGRES_3_DATABASE": "app",
 		// nginx: server-level backup stays in root (subDir = "")
 		"NGINX_ENABLED":       "true",
-		"NGINX_CONFIG_DIR":    nginxDir,
 		"DISCORD_ENABLED":     "true",
 		"DISCORD_WEBHOOK_URL": discordSrv.URL + "/hook",
 	}
@@ -383,8 +382,8 @@ func TestRunCycleMultiContainerAndMultiDBPartialFailure(t *testing.T) {
 	envPath := filepath.Join(dir, ".env")
 	cachePath := filepath.Join(dir, ".env.cache")
 	_ = os.WriteFile(envPath, []byte(fmt.Sprintf(
-		"GSHEET_SYNC_URL=%s\nGSHEET_CLIENT_ID=c1\nGSHEET_SYNC_TOKEN=t1\nGSHEET_WORKSHEET=vps-docker\n",
-		sheetSrv.URL,
+		"GSHEET_SYNC_URL=%s\nGSHEET_CLIENT_ID=c1\nGSHEET_SYNC_TOKEN=t1\nGSHEET_WORKSHEET=vps-docker\nBACKUP_DIR=%s\nLOG_FILE=%s\nNGINX_CONFIG_DIR=%s\n",
+		sheetSrv.URL, backupDir, logPath, nginxDir,
 	)), 0o600)
 
 	fixedNow := time.Date(2027, 1, 1, 8, 0, 0, 0, time.UTC)
@@ -392,7 +391,7 @@ func TestRunCycleMultiContainerAndMultiDBPartialFailure(t *testing.T) {
 
 	fakeOD := &recordingUploader{name: "onedrive"}
 	store := envfile.NewStore()
-	syncSvc := usecase.NewSyncService(store, sheets.NewClient())
+	syncSvc := usecase.NewSyncService(store, sheets.NewInsecureClientForTest())
 	svc := usecase.NewBackupService(
 		store,
 		envfile.NewLogResolver(clock),
@@ -400,7 +399,7 @@ func TestRunCycleMultiContainerAndMultiDBPartialFailure(t *testing.T) {
 		dumper.All(),
 		[]usecase.Uploader{fakeOD},
 		dumper.NewFSPruner(),
-		[]usecase.Notifier{notifier.NewDiscord()},
+		[]usecase.Notifier{notifier.NewDiscordWithAllowAnyURL()},
 		notifier.NewHostIPResolver(),
 		clock,
 	)
