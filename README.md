@@ -36,7 +36,7 @@ All project config (database credentials, nginx paths, Azure AD, SharePoint/OneD
    - The script creates `KEY | VALUE | MÔ TẢ` with default values, `SERVER_NAME`/`SERVER_IP` fields (used in Discord/Telegram notifications; `SERVER_IP` auto-detects the VPS interface IP if left blank), checkboxes for flags, and `NGINX_ENABLED` pre-checked (SSL is always excluded; uncheck if the server has no nginx).
    - Tick the DB checkbox(es) to back up, fill the yellow input cells (cells turn red when their group is enabled and still empty).
    - For existing tabs after template updates, run **Auto-Backup → Bổ sung biến còn thiếu vào tab hiện tại** (never overwrites existing values).
-6. Generate a client token (no `.env` or network needed):
+6. Generate a client token pair (no `.env` or network needed — do **not** invent a random `token_hash` by hand):
    ```bash
    # On Linux with the built binary:
    ./auto-backup sync --generate-token --client-id vps-app-prod
@@ -44,11 +44,22 @@ All project config (database credentials, nginx paths, Azure AD, SharePoint/OneD
    # Or from source on any OS:
    go run . sync --generate-token --client-id vps-app-prod
    ```
-7. Add a row to the `_access` tab:
-   - `client_id`: `vps-app-prod`
-   - `token_hash`: printed `sha256:<hex>`
-   - `allowed_projects`: `project-a` (comma-separated tabs, or `*` for all non-`_` tabs)
-   - `status`: `approved` *(change to `revoked` or delete the row to block immediately)*
+   The command prints three values:
+   - `GSHEET_CLIENT_ID` → put in `/opt/auto-backup/.env` on the VPS **and** in `_access.client_id`
+   - `GSHEET_SYNC_TOKEN` (64-char hex secret) → put **only** in `/opt/auto-backup/.env` on the VPS (**never** paste into the Sheet)
+   - `token_hash` (`sha256:<64-lowercase-hex>`) → put **only** in `_access.token_hash`
+7. Add one row per VPS to the `_access` tab:
+
+   | Column | Required? | What to enter | Example |
+   |---|---|---|---|
+   | `client_id` | Yes | Unique name for this VPS (must match `GSHEET_CLIENT_ID` in VPS `.env`) | `vps-app-prod` |
+   | `token_hash` | Yes | Exact `sha256:<64-lowercase-hex>` printed by `--generate-token` (not the raw token) | `sha256:9f86d0...` |
+   | `allowed_projects` | Yes | Exact worksheet tab name(s) this VPS may read, comma-separated, or `*` for all non-`_` tabs | `project-a` or `project-a,project-b` or `*` |
+   | `status` | Yes | Select `approved` from dropdown *(anything else, e.g. `pending` or `revoked`, is denied immediately)* | `approved` |
+   | `last_used_at` | Leave blank | Auto-updated with an ISO-8601 UTC timestamp by Apps Script on each successful sync | *(empty)* |
+   | `note` | Optional | Free-text description for humans | `App server Singapore` |
+
+   > To revoke a VPS immediately, change its `status` to `revoked` or delete its row.
 
 ## Step 2: Set up Microsoft Entra ID (SharePoint / OneDrive)
 
@@ -131,7 +142,7 @@ tail -f /var/log/auto-backup.log
 - **Credentials safety**: MySQL uses a temp `--defaults-extra-file` (`600`) and MongoDB uses a temp `--config` YAML (`600`), both deleted after the dump.
 - **Retention**: `RETENTION_HOURS` controls local dump pruning in `BACKUP_DIR` (default `/opt/auto-backup/dumps`, `24` hours in code; `168` recommended in the `Code.gs` server template).
 - **Targets & failures**:
-  - `SHAREPOINT_ENABLED` defaults to `true`; `ONEDRIVE_ENABLED` defaults to `false`.
+  - `SHAREPOINT_ENABLED` defaults to `true` and `ONEDRIVE_ENABLED` defaults to `false` in Go if the keys are omitted. Note that new tabs created via `Code.gs` (**Auto-Backup → Tạo tab server mới**) pre-check `ONEDRIVE_ENABLED` and leave `SHAREPOINT_ENABLED` unchecked — verify both checkboxes in your tab before running.
   - If Google Sheet sync fails during `run` and `.env.cache` exists, it logs a `WARNING` and reuses the cache.
   - If a source dump or SharePoint upload fails, remaining sources still run and the command exits non-zero. A failed OneDrive upload logs a `WARNING` and does not fail the cycle.
 
