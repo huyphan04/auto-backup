@@ -150,6 +150,8 @@ func (s *SystemdInstaller) discoverInstallations(out io.Writer) []domain.Install
 
 		var dir string
 		switch {
+		case strings.HasSuffix(execStart, "/auto-backup run --scheduled"):
+			dir = strings.TrimSuffix(execStart, "/auto-backup run --scheduled")
 		case strings.HasSuffix(execStart, "/auto-backup run"):
 			dir = strings.TrimSuffix(execStart, "/auto-backup run")
 		case strings.HasSuffix(execStart, "/scripts/run_backup.sh"):
@@ -166,6 +168,7 @@ func (s *SystemdInstaller) discoverInstallations(out io.Writer) []domain.Install
 			continue
 		}
 		var logFile string
+		// Never read LOG_FILE from remote-synced .env.cache for root deletion; only check local .env.
 		if m, err := s.store.Read(filepath.Join(dir, ".env")); err == nil {
 			if v := strings.TrimSpace(m.Get("LOG_FILE")); v != "" && ValidateLogFile(v) == nil {
 				logFile = path.Clean(v)

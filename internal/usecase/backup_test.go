@@ -15,18 +15,113 @@ import (
 	"auto-backup/internal/adapter/dumper"
 	"auto-backup/internal/adapter/envfile"
 	"auto-backup/internal/adapter/notifier"
+	"auto-backup/internal/adapter/sheets"
 	"auto-backup/internal/domain"
 	"auto-backup/internal/usecase"
 )
 
-func writeEnvFile(t *testing.T, path string, kv map[string]string) {
-	t.Helper()
-	var b strings.Builder
-	for k, v := range kv {
-		fmt.Fprintf(&b, "%s=%s\n", k, domain.FormatEnvValue(v))
+func TestGenerateClientToken(t *testing.T) {
+	tok, hash, err := usecase.GenerateClientToken()
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
 	}
-	if err := os.WriteFile(path, []byte(b.String()), 0o600); err != nil {
-		t.Fatal(err)
+	if len(tok) != 64 {
+		t.Errorf("expected 64-char hex token, got %d", len(tok))
+	}
+	if !strings.HasPrefix(hash, "sha256:") || len(hash) != len("sha256:")+64 {
+		t.Errorf("unexpected hash format: %q", hash)
+	}
+}
+
+func TestRunLocalFallbackWhenSheetURLMissing(t *testing.T) {
+	dir := t.TempDir()
+	envPath := filepath.Join(dir, ".env")
+	cachePath := filepath.Join(dir, ".env.cache")
+	_ = os.WriteFile(envPath, []byte("SHAREPOINT_ENABLED=false\n"), 0o600)
+
+	store := envfile.NewStore()
+	syncSvc := usecase.NewSyncService(store, sheets.NewClient())
+	svc := usecase.NewBackupService(store, envfile.NewLogResolver(time.Now), syncSvc, dumper.All(), nil, dumper.NewFSPruner(), nil, nil, time.Now)
+
+	if err := svc.RunCycle(usecase.CycleOptions{EnvFile: envPath, CacheFile: cachePath}); err == nil || !strings.Contains(err.Error(), "no backup source enabled") {
+		t.Fatalf("expected no backup source enabled error from RunCycle, got: %v", err)
+	}
+	if _, err := svc.BackupOnly(usecase.BackupOptions{EnvFile: envPath, CacheFile: cachePath}); err == nil || !strings.Contains(err.Error(), "no backup source enabled") {
+		t.Fatalf("expected no backup source enabled error from BackupOnly, got: %v", err)
+	}
+}
+
+func TestScheduledRunRespectsBackupIntervalHours(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	backupDir := filepath.Join(dir, "dumps")
+	logPath := filepath.Join(dir, "backup.log")
+	_ = os.MkdirAll(binDir, 0o755)
+	_ = os.MkdirAll(backupDir, 0o755)
+
+	pgOK := writeFakeDumper(t, binDir, "pg_dump", "ok")
+	sheetEnv := map[string]string{
+		"BACKUP_PROJECT_NAME":   "sched",
+		"BACKUP_INTERVAL_HOURS": "24",
+		"RETENTION_HOURS":       "168",
+		"SHAREPOINT_ENABLED":    "false",
+		"ONEDRIVE_ENABLED":      "false",
+		"POSTGRES_DATABASE":     "app",
+		"PG_DUMP_BIN":           pgOK,
+	}
+	sheetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "env": sheetEnv})
+	}))
+	defer sheetSrv.Close()
+
+	envPath := filepath.Join(dir, ".env")
+	cachePath := filepath.Join(dir, ".env.cache")
+	_ = os.WriteFile(envPath, []byte(fmt.Sprintf(
+		"GSHEET_SYNC_URL=%s\nGSHEET_CLIENT_ID=c1\nGSHEET_SYNC_TOKEN=t1\nGSHEET_WORKSHEET=sched\nBACKUP_DIR=%s\nLOG_FILE=%s\n",
+		sheetSrv.URL, backupDir, logPath,
+	)), 0o600)
+
+	now := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	store := envfile.NewStore()
+	syncSvc := usecase.NewSyncService(store, sheets.NewInsecureClientForTest())
+	svc := usecase.NewBackupService(store, envfile.NewLogResolver(clock), syncSvc, dumper.All(), nil, dumper.NewFSPruner(), nil, nil, clock)
+
+	// 1st scheduled run: no .last-backup -> runs backup.
+	if err := svc.RunCycle(usecase.CycleOptions{EnvFile: envPath, CacheFile: cachePath, Scheduled: true}); err != nil {
+		t.Fatalf("first scheduled run failed: %v", err)
+	}
+	countDumps := func() int {
+		entries, _ := os.ReadDir(backupDir)
+		n := 0
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".sql.gz") {
+				n++
+			}
+		}
+		return n
+	}
+	if got := countDumps(); got != 1 {
+		t.Fatalf("expected 1 dump after first run, got %d", got)
+	}
+
+	// 2nd scheduled run 12h later -> skipped.
+	now = now.Add(12 * time.Hour)
+	if err := svc.RunCycle(usecase.CycleOptions{EnvFile: envPath, CacheFile: cachePath, Scheduled: true}); err != nil {
+		t.Fatalf("second scheduled run failed: %v", err)
+	}
+	if got := countDumps(); got != 1 {
+		t.Fatalf("expected dump count still 1 when skipped at +12h, got %d", got)
+	}
+
+	// 3rd scheduled run at +24h -> runs again.
+	now = now.Add(12 * time.Hour)
+	if err := svc.RunCycle(usecase.CycleOptions{EnvFile: envPath, CacheFile: cachePath, Scheduled: true}); err != nil {
+		t.Fatalf("third scheduled run failed: %v", err)
+	}
+	if got := countDumps(); got != 2 {
+		t.Fatalf("expected 2 dumps after +24h run, got %d", got)
 	}
 }
 
@@ -47,7 +142,7 @@ func TestHelperDumperProcess(t *testing.T) {
 			}
 		}
 		b, err := os.ReadFile(defaultsFile)
-		if err != nil || !strings.Contains(string(b), `password="local-secret"`) {
+		if err != nil || !strings.Contains(string(b), `password="sheet-secret"`) {
 			fmt.Fprintf(os.Stderr, "unexpected mysql defaults: %v %s\n", err, string(b))
 			os.Exit(2)
 		}
@@ -71,14 +166,14 @@ func writeFakeDumper(t *testing.T, dir, name, mode string) string {
 		return script
 	}
 	script := filepath.Join(dir, name)
-	content := fmt.Sprintf("#!/bin/sh\nGO_WANT_HELPER_PROCESS=1 HELPER_TOOL=%s HELPER_MODE=%s exec '%s' -test.run=TestHelperDumperProcess -- \"$@\"\n", mode, mode, exe)
+	content := fmt.Sprintf("#!/bin/sh\nGO_WANT_HELPER_PROCESS=1 HELPER_MODE=%s exec '%s' -test.run=TestHelperDumperProcess -- \"$@\"\n", mode, exe)
 	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	return script
 }
 
-func TestRunContinuesAfterSourceFailureAndUsesLocalEnv(t *testing.T) {
+func TestRunContinuesAfterSourceFailureAndUsesSheetCreds(t *testing.T) {
 	dir := t.TempDir()
 	binOK := filepath.Join(dir, "bin-ok")
 	binFail := filepath.Join(dir, "bin-fail")
@@ -95,31 +190,39 @@ func TestRunContinuesAfterSourceFailureAndUsesLocalEnv(t *testing.T) {
 	mysqlCheck := writeFakeDumper(t, binCheck, "mysqldump", "check-mysql-pass")
 	mongoFake := writeFakeDumper(t, binOK, "mongodump", "ok")
 
-	envMap := map[string]string{
+	sheetEnv := map[string]string{
 		"BACKUP_PROJECT_NAME": "demo",
-		"BACKUP_DIR":          backupDir,
-		"LOG_FILE":            logPath,
 		"SHAREPOINT_ENABLED":  "false",
 		"ONEDRIVE_ENABLED":    "false",
 		"POSTGRES_DATABASE":   "pgdb",
 		"PG_DUMP_BIN":         pgFake,
 		"MYSQL_ENABLED":       "true",
 		"MYSQL_DATABASE":      "mydb",
-		"MYSQL_PASS":          "local-secret",
+		"MYSQL_PASS":          "sheet-secret",
 		"MYSQL_DUMP_BIN":      mysqlFail,
 		"MONGO_ENABLED":       "true",
 		"MONGO_DATABASE":      "mgdb",
 		"MONGO_DUMP_BIN":      mongoFake,
 	}
 
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "env": sheetEnv})
+	}))
+	defer srv.Close()
+
 	envPath := filepath.Join(dir, ".env")
-	writeEnvFile(t, envPath, envMap)
+	cachePath := filepath.Join(dir, ".env.cache")
+	_ = os.WriteFile(envPath, []byte(fmt.Sprintf(
+		"GSHEET_SYNC_URL=%s\nGSHEET_CLIENT_ID=c1\nGSHEET_SYNC_TOKEN=t1\nGSHEET_WORKSHEET=demo\nBACKUP_DIR=%s\nLOG_FILE=%s\nMYSQL_PASS=local-wrong\n",
+		srv.URL, backupDir, logPath,
+	)), 0o600)
 
 	store := envfile.NewStore()
-	svc := usecase.NewBackupService(store, envfile.NewLogResolver(time.Now), dumper.All(), nil, dumper.NewFSPruner(), nil, nil, time.Now)
+	syncSvc := usecase.NewSyncService(store, sheets.NewInsecureClientForTest())
+	svc := usecase.NewBackupService(store, envfile.NewLogResolver(time.Now), syncSvc, dumper.All(), nil, dumper.NewFSPruner(), nil, nil, time.Now)
 
 	// Sub-test 1: MySQL fails, Postgres and Mongo still succeed, no .tmp left.
-	err := svc.RunCycle(usecase.CycleOptions{EnvFile: envPath})
+	err := svc.RunCycle(usecase.CycleOptions{EnvFile: envPath, CacheFile: cachePath})
 	if err == nil || !strings.Contains(err.Error(), "mysql") {
 		t.Fatalf("expected error mentioning mysql, got: %v", err)
 	}
@@ -139,11 +242,15 @@ func TestRunContinuesAfterSourceFailureAndUsesLocalEnv(t *testing.T) {
 		t.Errorf("did not expect mysql dump on failure, got: %v", names)
 	}
 
-	// Sub-test 2: local .env password is passed via defaults file and succeeds.
-	envMap["MYSQL_DUMP_BIN"] = mysqlCheck
-	writeEnvFile(t, envPath, envMap)
-	if err := svc.RunCycle(usecase.CycleOptions{EnvFile: envPath}); err != nil {
-		t.Fatalf("expected success using local .env password, got: %v", err)
+	logBytes, _ := os.ReadFile(logPath)
+	if !strings.Contains(string(logBytes), "WARNING: key MYSQL_PASS in .env is ignored") {
+		t.Errorf("expected ignored MYSQL_PASS warning in log, got:\n%s", string(logBytes))
+	}
+
+	// Sub-test 2: sheet password wins over wrong local .env password.
+	sheetEnv["MYSQL_DUMP_BIN"] = mysqlCheck
+	if err := svc.RunCycle(usecase.CycleOptions{EnvFile: envPath, CacheFile: cachePath}); err != nil {
+		t.Fatalf("expected success using sheet password, got: %v", err)
 	}
 }
 
@@ -184,12 +291,10 @@ func TestRunCycleDispatchesDiscordAndTelegramNotificationsAndIsolatesErrors(t *t
 	}))
 	defer telegramSrv.Close()
 
-	envMap := map[string]string{
+	sheetEnv := map[string]string{
 		"SERVER_NAME":         "vps-prod-01",
 		"SERVER_IP":           "203.0.113.10",
 		"BACKUP_PROJECT_NAME": "billing",
-		"BACKUP_DIR":          backupDir,
-		"LOG_FILE":            logPath,
 		"SHAREPOINT_ENABLED":  "false",
 		"ONEDRIVE_ENABLED":    "false",
 		"POSTGRES_DATABASE":   "billingdb",
@@ -204,8 +309,17 @@ func TestRunCycleDispatchesDiscordAndTelegramNotificationsAndIsolatesErrors(t *t
 		"TELEGRAM_CHAT_ID":    "-100987654321",
 	}
 
+	sheetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "env": sheetEnv})
+	}))
+	defer sheetSrv.Close()
+
 	envPath := filepath.Join(dir, ".env")
-	writeEnvFile(t, envPath, envMap)
+	cachePath := filepath.Join(dir, ".env.cache")
+	_ = os.WriteFile(envPath, []byte(fmt.Sprintf(
+		"GSHEET_SYNC_URL=%s\nGSHEET_CLIENT_ID=c1\nGSHEET_SYNC_TOKEN=t1\nGSHEET_WORKSHEET=billing\nBACKUP_DIR=%s\nLOG_FILE=%s\n",
+		sheetSrv.URL, backupDir, logPath,
+	)), 0o600)
 
 	fixedNow := time.Date(2026, 12, 30, 23, 30, 0, 0, time.UTC)
 	ticks := 0
@@ -215,6 +329,7 @@ func TestRunCycleDispatchesDiscordAndTelegramNotificationsAndIsolatesErrors(t *t
 	}
 
 	store := envfile.NewStore()
+	syncSvc := usecase.NewSyncService(store, sheets.NewInsecureClientForTest())
 	notifiers := []usecase.Notifier{
 		notifier.NewDiscordWithAllowAnyURL(),
 		notifier.NewTelegramWithRoot(telegramSrv.URL),
@@ -222,6 +337,7 @@ func TestRunCycleDispatchesDiscordAndTelegramNotificationsAndIsolatesErrors(t *t
 	svc := usecase.NewBackupService(
 		store,
 		envfile.NewLogResolver(clock),
+		syncSvc,
 		dumper.All(),
 		nil,
 		dumper.NewFSPruner(),
@@ -231,7 +347,7 @@ func TestRunCycleDispatchesDiscordAndTelegramNotificationsAndIsolatesErrors(t *t
 	)
 
 	// 1) Partial failure -> 1 summary notification per channel with error + created PG file + IP.
-	if err := svc.RunCycle(usecase.CycleOptions{EnvFile: envPath}); err == nil {
+	if err := svc.RunCycle(usecase.CycleOptions{EnvFile: envPath, CacheFile: cachePath}); err == nil {
 		t.Fatal("expected cycle error when mysql fails")
 	}
 	if len(discordBodies) != 1 || len(telegramBodies) != 1 {
@@ -249,10 +365,9 @@ func TestRunCycleDispatchesDiscordAndTelegramNotificationsAndIsolatesErrors(t *t
 	}
 
 	// 2) Full success when Discord fails (HTTP 429) -> cycle still succeeds and Telegram still receives notification.
-	envMap["MYSQL_ENABLED"] = "false"
-	writeEnvFile(t, envPath, envMap)
+	sheetEnv["MYSQL_ENABLED"] = "false"
 	discordFail = true
-	if err := svc.RunCycle(usecase.CycleOptions{EnvFile: envPath}); err != nil {
+	if err := svc.RunCycle(usecase.CycleOptions{EnvFile: envPath, CacheFile: cachePath}); err != nil {
 		t.Fatalf("expected cycle success despite discord webhook failure, got: %v", err)
 	}
 	if len(telegramBodies) != 2 || !strings.Contains(telegramBodies[1], "BACKUP THÀNH CÔNG") {
@@ -265,13 +380,14 @@ func TestRunCycleDispatchesDiscordAndTelegramNotificationsAndIsolatesErrors(t *t
 
 	// 3) TestNotify sends test message when discord recovers.
 	discordFail = false
-	sent, err := svc.TestNotify(envPath)
+	sent, err := svc.TestNotify(envPath, cachePath)
 	if err != nil {
 		t.Fatalf("TestNotify failed: %v", err)
 	}
 	if strings.Join(sent, ",") != "discord,telegram" {
 		t.Errorf("unexpected TestNotify sent channels: %v", sent)
 	}
+	_ = domain.BackupStatusSuccess
 }
 
 func TestRunCycleMultiContainerAndMultiDBPartialFailure(t *testing.T) {
@@ -301,12 +417,10 @@ func TestRunCycleMultiContainerAndMultiDBPartialFailure(t *testing.T) {
 	_ = os.MkdirAll(nginxDir, 0o755)
 	_ = os.WriteFile(filepath.Join(nginxDir, "nginx.conf"), []byte("events {}\n"), 0o644)
 
-	envMap := map[string]string{
+	sheetEnv := map[string]string{
 		"SERVER_NAME":         "vps-docker-01",
 		"SERVER_IP":           "10.0.0.5",
 		"BACKUP_PROJECT_NAME": "vps-docker",
-		"BACKUP_DIR":          backupDir,
-		"LOG_FILE":            logPath,
 		"SHAREPOINT_ENABLED":  "false",
 		"ONEDRIVE_ENABLED":    "true",
 		// Container 1: 2 DBs (succeeds)
@@ -330,22 +444,32 @@ func TestRunCycleMultiContainerAndMultiDBPartialFailure(t *testing.T) {
 		"POSTGRES_3_DATABASE": "app",
 		// nginx: server-level backup stays in root (subDir = "")
 		"NGINX_ENABLED":       "true",
-		"NGINX_CONFIG_DIR":    nginxDir,
 		"DISCORD_ENABLED":     "true",
 		"DISCORD_WEBHOOK_URL": discordSrv.URL + "/hook",
 	}
 
+	sheetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "env": sheetEnv})
+	}))
+	defer sheetSrv.Close()
+
 	envPath := filepath.Join(dir, ".env")
-	writeEnvFile(t, envPath, envMap)
+	cachePath := filepath.Join(dir, ".env.cache")
+	_ = os.WriteFile(envPath, []byte(fmt.Sprintf(
+		"GSHEET_SYNC_URL=%s\nGSHEET_CLIENT_ID=c1\nGSHEET_SYNC_TOKEN=t1\nGSHEET_WORKSHEET=vps-docker\nBACKUP_DIR=%s\nLOG_FILE=%s\nNGINX_CONFIG_DIR=%s\n",
+		sheetSrv.URL, backupDir, logPath, nginxDir,
+	)), 0o600)
 
 	fixedNow := time.Date(2027, 1, 1, 8, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return fixedNow }
 
 	fakeOD := &recordingUploader{name: "onedrive"}
 	store := envfile.NewStore()
+	syncSvc := usecase.NewSyncService(store, sheets.NewInsecureClientForTest())
 	svc := usecase.NewBackupService(
 		store,
 		envfile.NewLogResolver(clock),
+		syncSvc,
 		dumper.All(),
 		[]usecase.Uploader{fakeOD},
 		dumper.NewFSPruner(),
@@ -354,7 +478,7 @@ func TestRunCycleMultiContainerAndMultiDBPartialFailure(t *testing.T) {
 		clock,
 	)
 
-	err := svc.RunCycle(usecase.CycleOptions{EnvFile: envPath})
+	err := svc.RunCycle(usecase.CycleOptions{EnvFile: envPath, CacheFile: cachePath})
 	if err == nil || !strings.Contains(err.Error(), "postgres[proj-b/app]") {
 		t.Fatalf("expected failure naming postgres[proj-b/app], got: %v", err)
 	}

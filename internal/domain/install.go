@@ -25,14 +25,14 @@ After=network-online.target docker.service postgresql.service mysql.service mong
 Type=oneshot
 User=__SERVICE_USER__
 Group=__SERVICE_USER__
-ExecStart=__INSTALL_DIR__/auto-backup run
+ExecStart=__INSTALL_DIR__/auto-backup run --scheduled
 `
 
 const TimerTemplate = `[Unit]
-Description=Run __PROJECT_NAME__ backup every __INTERVAL_HOURS__ hour(s)
+Description=Check __PROJECT_NAME__ backup schedule every hour (interval controlled by BACKUP_INTERVAL_HOURS)
 
 [Timer]
-OnCalendar=*-*-* 00/__INTERVAL_HOURS__:00:00
+OnCalendar=*-*-* *:00:00
 Persistent=true
 RandomizedDelaySec=60
 
@@ -40,79 +40,14 @@ RandomizedDelaySec=60
 WantedBy=timers.target
 `
 
-const DefaultEnvExample = `# Local configuration for auto-backup (.env)
-# Keep permissions at 600 (chmod 600 .env) and never commit this file.
-
-# --- Server ---
-SERVER_NAME=
-SERVER_IP=
-BACKUP_PROJECT_NAME=
-BACKUP_DIR=/opt/auto-backup/dumps
-RETENTION_HOURS=168
-LOG_FILE=/var/log/auto-backup.log
-
-# --- PostgreSQL ---
-POSTGRES_ENABLED=false
-POSTGRES_NAME=
-POSTGRES_HOST=127.0.0.1
-POSTGRES_PORT=5432
-POSTGRES_USER=
-POSTGRES_PASS=
-POSTGRES_DATABASE=
-PG_DUMP_BIN=pg_dump
-
-# --- MySQL / MariaDB ---
-MYSQL_ENABLED=false
-MYSQL_NAME=
-MYSQL_HOST=127.0.0.1
-MYSQL_PORT=3306
-MYSQL_USER=
-MYSQL_PASS=
-MYSQL_DATABASE=
-MYSQL_DUMP_BIN=mysqldump
-
-# --- MongoDB ---
-MONGO_ENABLED=false
-MONGO_NAME=
-MONGO_URI=
-MONGO_HOST=127.0.0.1
-MONGO_PORT=27017
-MONGO_USER=
-MONGO_PASS=
-MONGO_AUTH_DB=admin
-MONGO_DATABASE=
-MONGO_DUMP_BIN=mongodump
-
-# --- Nginx (SSL files/dirs always excluded) ---
-NGINX_ENABLED=true
-NGINX_CONFIG_DIR=/etc/nginx
-NGINX_EXCLUDE=
-
-# --- Azure AD / Microsoft Graph ---
-TENANT_ID=
-CLIENT_ID=
-CLIENT_SECRET=
-
-# --- SharePoint ---
-SHAREPOINT_ENABLED=false
-SHAREPOINT_HOSTNAME=
-SHAREPOINT_SITE_PATH=
-SHAREPOINT_FOLDER=
-
-# --- OneDrive ---
-ONEDRIVE_ENABLED=false
-ONEDRIVE_USER=
-ONEDRIVE_DRIVE_ID=
-ONEDRIVE_FOLDER=AutoBackup
-
-# --- Discord Notification ---
-DISCORD_ENABLED=false
-DISCORD_WEBHOOK_URL=
-
-# --- Telegram Notification ---
-TELEGRAM_ENABLED=false
-TELEGRAM_BOT_TOKEN=
-TELEGRAM_CHAT_ID=
+const DefaultEnvExample = `# Bootstrap configuration for auto-backup (Google Sheet sync mode)
+# All database (PostgreSQL, MySQL, MongoDB) and nginx settings must be declared
+# in the Google Sheet tab below. Any POSTGRES_*/PG_*/MYSQL_*/MONGO_*/NGINX_*
+# or BACKUP_PROJECT_NAME/BACKUP_FILE_NAME keys placed here are ignored.
+GSHEET_SYNC_URL=
+GSHEET_CLIENT_ID=
+GSHEET_SYNC_TOKEN=
+GSHEET_WORKSHEET=
 `
 
 var leftoverPlaceholderRe = regexp.MustCompile(`__[A-Z_]+__`)

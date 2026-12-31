@@ -9,6 +9,7 @@ import (
 	"auto-backup/internal/adapter/envfile"
 	"auto-backup/internal/adapter/graph"
 	"auto-backup/internal/adapter/notifier"
+	"auto-backup/internal/adapter/sheets"
 	"auto-backup/internal/adapter/sysops"
 	"auto-backup/internal/cli"
 	"auto-backup/internal/usecase"
@@ -30,11 +31,14 @@ func main() {
 
 	store := envfile.NewStore()
 	logRes := envfile.NewLogResolver(time.Now)
+	sheetClient := sheets.NewClient()
 	graphClient := graph.NewClient()
 
+	syncSvc := usecase.NewSyncService(store, sheetClient)
 	backupSvc := usecase.NewBackupService(
 		store,
 		logRes,
+		syncSvc,
 		dumper.All(),
 		[]usecase.Uploader{
 			graph.NewSharePointUploader(graphClient),
@@ -48,12 +52,14 @@ func main() {
 	sysInstaller := sysops.NewSystemdInstaller(store)
 
 	app := &cli.App{
-		Backup:         backupSvc,
-		System:         sysInstaller,
-		DefaultEnvPath: filepath.Join(dir, ".env"),
-		Stdin:          os.Stdin,
-		Stdout:         os.Stdout,
-		Stderr:         os.Stderr,
+		Sync:             syncSvc,
+		Backup:           backupSvc,
+		System:           sysInstaller,
+		DefaultEnvPath:   filepath.Join(dir, ".env"),
+		DefaultCachePath: filepath.Join(dir, ".env.cache"),
+		Stdin:            os.Stdin,
+		Stdout:           os.Stdout,
+		Stderr:           os.Stderr,
 	}
 
 	os.Exit(app.Run(os.Args[1:]))

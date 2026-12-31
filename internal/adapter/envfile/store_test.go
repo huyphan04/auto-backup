@@ -3,13 +3,18 @@ package envfile
 import (
 	"path/filepath"
 	"testing"
+
+	"auto-backup/internal/domain"
 )
 
 func TestAtomicWriteAndReadEnv(t *testing.T) {
 	store := NewStore()
 	tmpDir := t.TempDir()
-	envPath := filepath.Join(tmpDir, ".env")
-	content := "BACKUP_PROJECT_NAME=scorex\nPOSTGRES_PASS='p@ss word'\n"
+	envPath := filepath.Join(tmpDir, ".env.cache")
+	content := domain.RenderEnvContent("scorex", domain.EnvMap{
+		"BACKUP_PROJECT_NAME": "scorex",
+		"POSTGRES_PASS":       "p@ss word",
+	})
 
 	if _, err := store.WriteAtomic(envPath, []byte(content), 0o600, true); err != nil {
 		t.Fatalf("WriteAtomic failed: %v", err)

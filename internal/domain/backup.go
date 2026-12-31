@@ -8,6 +8,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
+)
+
+const (
+	DefaultBackupIntervalHours = 4
+	scheduleJitterTolerance    = 2 * time.Minute
 )
 
 var (
@@ -152,6 +158,23 @@ func ResolveRetentionHours(env EnvMap) int {
 		}
 	}
 	return retentionHours
+}
+
+func ResolveBackupIntervalHours(env EnvMap) int {
+	if raw := strings.TrimSpace(env.Get("BACKUP_INTERVAL_HOURS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 1 {
+			return n
+		}
+	}
+	return DefaultBackupIntervalHours
+}
+
+func IsBackupDue(lastRun, now time.Time, intervalHours int) (due bool, nextDue time.Time) {
+	if lastRun.IsZero() || intervalHours <= 0 {
+		return true, now
+	}
+	nextDue = lastRun.Add(time.Duration(intervalHours) * time.Hour)
+	return !now.Add(scheduleJitterTolerance).Before(nextDue), nextDue
 }
 
 func BackupFileName(base, source, timestamp, ext string) string {
