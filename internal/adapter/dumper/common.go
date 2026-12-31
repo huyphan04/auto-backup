@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 
 	"auto-backup/internal/domain"
@@ -132,4 +134,90 @@ func logDumpCompleted(log usecase.Logger, tag, dst string) {
 		sizeStr = domain.HumanSize(info.Size())
 	}
 	log.Log(tag, fmt.Sprintf("Backup completed successfully: %s (%s)", dst, sizeStr))
+}
+
+func resolveCompanionBin(dumpBin string, candidates ...string) (string, bool) {
+	if strings.ContainsAny(dumpBin, `/\`) {
+		dir := filepath.Dir(dumpBin)
+		suffixes := []string{""}
+		if runtime.GOOS == "windows" {
+			suffixes = []string{".exe", ".cmd", ".bat", ""}
+		}
+		for _, cand := range candidates {
+			for _, suf := range suffixes {
+				p := filepath.Join(dir, cand+suf)
+				if info, err := os.Stat(p); err == nil && !info.IsDir() {
+					return p, true
+				}
+			}
+		}
+	}
+	for _, cand := range candidates {
+		if p, err := exec.LookPath(cand); err == nil {
+			return p, true
+		}
+	}
+	return "", false
+}
+
+func runQueryCommand(cmd *exec.Cmd, binLabel string) ([]string, error) {
+	var stdout bytes.Buffer
+	stderrTail := &cappedBuffer{max: 8192}
+	cmd.Stdout = &stdout
+	cmd.Stderr = stderrTail
+
+	if err := cmd.Run(); err != nil {
+		if msg := stderrTail.String(); msg != "" {
+			return nil, fmt.Errorf("%s failed: %w: %s", binLabel, err, strings.ReplaceAll(msg, "\n", " | "))
+		}
+		return nil, fmt.Errorf("%s failed: %w", binLabel, err)
+	}
+
+	var lines []string
+	for _, raw := range strings.Split(stdout.String(), "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines, nil
+}
+
+func filterDiscoveredDBs(discovered, explicit []string, isSystem func(string) bool) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, raw := range discovered {
+		name := strings.TrimSpace(raw)
+		if name == "" || isSystem(name) || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	for _, raw := range explicit {
+		name := strings.TrimSpace(raw)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, name)
+	}
+	return out
+}
+
+func uniqueDumpPath(dir, fileName string, used map[string]int) string {
+	key := strings.ToLower(fileName)
+	count := used[key]
+	used[key] = count + 1
+	if count == 0 {
+		return filepath.Join(dir, fileName)
+	}
+
+	for _, ext := range domain.BackupExtensions {
+		if strings.HasSuffix(fileName, ext) {
+			stem := strings.TrimSuffix(fileName, ext)
+			return filepath.Join(dir, fmt.Sprintf("%s_%d%s", stem, count+1, ext))
+		}
+	}
+	return filepath.Join(dir, fmt.Sprintf("%s_%d", fileName, count+1))
 }

@@ -19,7 +19,7 @@ const (
 const ServiceTemplate = `[Unit]
 Description=__PROJECT_NAME__ database/nginx backup and SharePoint upload
 Wants=network-online.target
-After=network-online.target postgresql.service mysql.service mongod.service nginx.service
+After=network-online.target docker.service postgresql.service mysql.service mongod.service nginx.service
 
 [Service]
 Type=oneshot

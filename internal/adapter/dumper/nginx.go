@@ -18,7 +18,15 @@ func NewNginx() *NginxDumper { return &NginxDumper{} }
 
 func (d *NginxDumper) Name() string { return "nginx" }
 
-func (d *NginxDumper) Dump(req domain.DumpRequest, log usecase.Logger) (string, error) {
+func (d *NginxDumper) Dump(req domain.DumpRequest, log usecase.Logger) []usecase.DumpOutput {
+	dst, err := d.dumpDir(req, log)
+	if err != nil {
+		return []usecase.DumpOutput{{Target: "nginx", Err: err}}
+	}
+	return []usecase.DumpOutput{{Target: "nginx", FilePath: dst}}
+}
+
+func (d *NginxDumper) dumpDir(req domain.DumpRequest, log usecase.Logger) (string, error) {
 	configDir := req.Env.GetOrDefault("NGINX_CONFIG_DIR", "/etc/nginx")
 	info, err := os.Stat(configDir)
 	if err != nil {

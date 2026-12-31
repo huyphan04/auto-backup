@@ -6,9 +6,9 @@ Single Go binary that runs on a Linux VPS via systemd every 4 hours, syncs per-p
 
 - Linux with `systemd` (`systemctl`, `useradd`)
 - Only the client CLI for each database you enable:
-  - PostgreSQL: `pg_dump` (`postgresql-client`)
-  - MySQL / MariaDB: `mysqldump` or `mariadb-dump`
-  - MongoDB: `mongodump` (`mongodb-database-tools`)
+  - PostgreSQL: `pg_dump` (plus `psql` when using `POSTGRES_DATABASE=*`, both in `postgresql-client`)
+  - MySQL / MariaDB: `mysqldump` or `mariadb-dump` (plus `mysql`/`mariadb` client when using `MYSQL_DATABASE=*`)
+  - MongoDB: `mongodump` (`mongodb-database-tools`), plus `mongosh` only when using `MONGO_DATABASE=*`
   - nginx: no external tool required (built-in tar+gzip)
 
 ## Templates (initial setup)
@@ -130,12 +130,30 @@ tail -f /var/log/auto-backup.log
 
 ### Backup sources
 
-| Source | Enable flag | Key settings | Archive pattern |
+| Source | Enable flag | Key settings | Archive pattern (single DB default) |
 |---|---|---|---|
-| PostgreSQL | `POSTGRES_ENABLED` (default: `true` if `POSTGRES_DATABASE` is set) | `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASS`, `POSTGRES_DATABASE`, `PG_DUMP_BIN` | `<base>_<hhmmAM/PM>_<dd>_<mm>_<yyyy>.sql.gz` |
-| MySQL / MariaDB | `MYSQL_ENABLED=true` | `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASS`, `MYSQL_DATABASE`, `MYSQL_DUMP_BIN` | `<base>_mysql_<hhmmAM/PM>_<dd>_<mm>_<yyyy>.sql.gz` |
-| MongoDB | `MONGO_ENABLED=true` | `MONGO_URI` or `MONGO_HOST`/`MONGO_PORT`/`MONGO_USER`/`MONGO_PASS`/`MONGO_AUTH_DB`, `MONGO_DATABASE` (empty = all DBs), `MONGO_DUMP_BIN` | `<base>_mongo_<hhmmAM/PM>_<dd>_<mm>_<yyyy>.archive.gz` |
+| PostgreSQL | `POSTGRES_ENABLED` (default: `true` if `POSTGRES_DATABASE` is set) | `POSTGRES_NAME`, `POSTGRES_HOST`, `POSTGRES_PORT`, `POSTGRES_USER`, `POSTGRES_PASS`, `POSTGRES_DATABASE` (single DB, `db1,db2`, or `*`), `PG_DUMP_BIN` | `<base>_<hhmmAM/PM>_<dd>_<mm>_<yyyy>.sql.gz` |
+| MySQL / MariaDB | `MYSQL_ENABLED=true` | `MYSQL_NAME`, `MYSQL_HOST`, `MYSQL_PORT`, `MYSQL_USER`, `MYSQL_PASS`, `MYSQL_DATABASE` (single DB, `db1,db2`, or `*`), `MYSQL_DUMP_BIN` | `<base>_mysql_<hhmmAM/PM>_<dd>_<mm>_<yyyy>.sql.gz` |
+| MongoDB | `MONGO_ENABLED=true` | `MONGO_NAME`, `MONGO_URI` or `MONGO_HOST`/`MONGO_PORT`/`MONGO_USER`/`MONGO_PASS`/`MONGO_AUTH_DB`, `MONGO_DATABASE` (empty = single archive of all DBs; `db1,db2` or `*` = one archive per DB), `MONGO_DUMP_BIN` | `<base>_mongo_<hhmmAM/PM>_<dd>_<mm>_<yyyy>.archive.gz` |
 | nginx | `NGINX_ENABLED=true` | `NGINX_CONFIG_DIR` (default `/etc/nginx`), `NGINX_EXCLUDE` (optional comma-separated globs) | `<base>_nginx_<hhmmAM/PM>_<dd>_<mm>_<yyyy>.tar.gz` |
+
+#### Multiple databases & Docker containers on one VPS
+
+- **Multiple databases in one instance**: Set `POSTGRES_DATABASE`, `MYSQL_DATABASE`, or `MONGO_DATABASE` to a comma-separated list (`db1, db2`) or `*` to auto-discover every user database (system databases are skipped: `template0`, `template1`, `postgres` for PostgreSQL; `information_schema`, `performance_schema`, `mysql`, `sys` for MySQL/MariaDB; `admin`, `local`, `config` for MongoDB). To include `postgres` alongside wildcard discovery, write `*, postgres`.
+- **Multiple Docker containers of the same engine**: Map each container port to localhost (for example `127.0.0.1:5432:5432`, `127.0.0.1:5433:5432`) and declare additional indexed blocks (`POSTGRES_2_*`, `POSTGRES_3_*`, `MYSQL_2_*`, `MONGO_2_*`) on the same Google Sheet server tab. Use the Sheet menu **Auto-Backup → Thêm cụm Database (Docker / Multi-DB)** to insert a formatted block automatically.
+- **Per-container settings**: Every indexed block `N >= 2` supports `<ENGINE>_<N>_ENABLED`, `<ENGINE>_<N>_NAME` (project name used as filename prefix and cloud subfolder), `HOST`, `PORT`, `USER`, `PASS`, `DATABASE` (also supports `db1,db2` and `*`), and optional `<ENGINE>_<N>_DUMP_BIN` (defaults to `PG_DUMP_BIN` / `MYSQL_DUMP_BIN` / `MONGO_DUMP_BIN`). MongoDB blocks also accept `URI` and `AUTH_DB`.
+- **Project resolution & cloud subfolders**:
+  - **Single unlabeled primary DB (legacy)**: keeps the legacy filename pattern above and uploads directly to `SHAREPOINT_FOLDER` / `ONEDRIVE_FOLDER` root. `nginx` backups also stay in the root folder.
+  - **Multi-backup** (multiple DBs, `*`, labeled instance with `*_NAME`, or indexed containers `*_2_*`): resolves `project` from `*_NAME` (falling back to the database name, or `instN` for unlabeled full-instance MongoDB dumps). Files are named `<project>_<source>_<db>_<timestamp><ext>` (omitting `_<db>` when `<db>` matches `<project>` case-insensitively), kept flat in local `BACKUP_DIR`, and uploaded into `<SHAREPOINT_FOLDER|ONEDRIVE_FOLDER>/<project>/<file>`:
+    ```text
+    BACKUP_SERVER/S165/
+    ├── kol/            kol_postgres_0102AM_01_01_2027.sql.gz
+    ├── adserver-dsp/   adserver-dsp_postgres_adserver_dsp_0102AM_01_01_2027.sql.gz
+    ├── msd-cms-hpv/    msd-cms-hpv_mysql_admin_hpv_0102AM_01_01_2027.sql.gz
+    ├── nws/            nws_mongo_networldsolution_0102AM_01_01_2027.archive.gz
+    └── nwa-brx_nginx_0102AM_01_01_2027.tar.gz
+    ```
+  - Per-target failures are isolated so remaining containers and databases still dump and upload.
 
 - **Base name fallback**: `BACKUP_PROJECT_NAME` (defaults to the worksheet tab name during `sync`) → `BACKUP_FILE_NAME` → `POSTGRES_DATABASE` → `MYSQL_DATABASE` → `MONGO_DATABASE` → `backup`. Unsafe characters are replaced with `_`.
 - **nginx SSL exclusion**: dirs named `ssl`, `certs`, `private`, `letsencrypt` and files/symlinks ending in `.key`, `.pem`, `.crt`, `.cer`, `.csr`, `.p12`, `.pfx`, `.der`, `.jks` are always skipped. Unreadable non-SSL files log a `WARNING` and are skipped.

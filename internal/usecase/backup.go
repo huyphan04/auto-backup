@@ -206,12 +206,17 @@ func (b *BackupService) BackupOnly(opts BackupOptions) (*BackupResult, error) {
 			failures = append(failures, fmt.Sprintf("%s: dumper not registered", name))
 			continue
 		}
-		dumpFile, err := dumper.Dump(req, log)
-		if err != nil {
-			failures = append(failures, fmt.Sprintf("%s: %v", name, err))
-			continue
+		for _, out := range dumper.Dump(req, log) {
+			target := out.Target
+			if target == "" {
+				target = name
+			}
+			if out.Err != nil {
+				failures = append(failures, fmt.Sprintf("%s: %v", target, out.Err))
+				continue
+			}
+			res.DumpFiles = append(res.DumpFiles, out.FilePath)
 		}
-		res.DumpFiles = append(res.DumpFiles, dumpFile)
 	}
 
 	b.pruner.Prune(req.BackupDir, b.pruneCutoff(env), log)
@@ -295,48 +300,54 @@ func (b *BackupService) RunCycle(opts CycleOptions) error {
 			continue
 		}
 
-		dumpFile, err := dumper.Dump(req, log)
-		if err != nil {
-			log.Log("run", fmt.Sprintf("ERROR: %s backup failed: %v", name, err))
-			failures = append(failures, fmt.Sprintf("%s: %v", name, err))
-			continue
-		}
-		size, exists := b.pruner.FileSize(dumpFile)
-		if !exists {
-			log.Log("run", fmt.Sprintf("ERROR: %s backup did not produce a valid dump file", name))
-			failures = append(failures, fmt.Sprintf("%s: missing dump file", name))
-			continue
-		}
-		artifacts = append(artifacts, domain.BackupArtifact{
-			Source:   name,
-			FileName: filepath.Base(dumpFile),
-			Size:     size,
-		})
-
-		if spEnabled {
-			log.Log("run", fmt.Sprintf("Dump created: %s, uploading to SharePoint...", dumpFile))
-			if up, ok := b.uploaders["sharepoint"]; !ok {
-				failures = append(failures, fmt.Sprintf("%s (SharePoint upload): uploader not registered", name))
-			} else if _, err := up.Upload(env, dumpFile, log); err != nil {
-				log.Log("run", fmt.Sprintf("ERROR: upload failed for %s (file kept locally for the next retry)", dumpFile))
-				failures = append(failures, fmt.Sprintf("%s (SharePoint upload): %v", name, err))
-			} else {
-				log.Log("run", fmt.Sprintf("Upload succeeded for %s", dumpFile))
-				spUploaded = true
+		for _, out := range dumper.Dump(req, log) {
+			target := out.Target
+			if target == "" {
+				target = name
 			}
-		} else {
-			log.Log("run", fmt.Sprintf("Dump created: %s (SharePoint upload disabled via SHAREPOINT_ENABLED=false)", dumpFile))
-		}
+			if out.Err != nil {
+				log.Log("run", fmt.Sprintf("ERROR: %s backup failed: %v", target, out.Err))
+				failures = append(failures, fmt.Sprintf("%s: %v", target, out.Err))
+				continue
+			}
+			dumpFile := out.FilePath
+			size, exists := b.pruner.FileSize(dumpFile)
+			if !exists {
+				log.Log("run", fmt.Sprintf("ERROR: %s backup did not produce a valid dump file", target))
+				failures = append(failures, fmt.Sprintf("%s: missing dump file", target))
+				continue
+			}
+			artifacts = append(artifacts, domain.BackupArtifact{
+				Source:   target,
+				FileName: filepath.Base(dumpFile),
+				Size:     size,
+			})
 
-		if odEnabled {
-			log.Log("run", fmt.Sprintf("Uploading %s to OneDrive...", dumpFile))
-			if up, ok := b.uploaders["onedrive"]; ok {
-				if _, err := up.Upload(env, dumpFile, log); err != nil {
-					log.Log("run", fmt.Sprintf("WARNING: OneDrive upload failed for %s (kept locally)", dumpFile))
-					warnings = append(warnings, fmt.Sprintf("%s (OneDrive upload): %v", name, err))
+			if spEnabled {
+				log.Log("run", fmt.Sprintf("Dump created: %s, uploading to SharePoint...", dumpFile))
+				if up, ok := b.uploaders["sharepoint"]; !ok {
+					failures = append(failures, fmt.Sprintf("%s (SharePoint upload): uploader not registered", target))
+				} else if _, err := up.Upload(env, dumpFile, out.Project, log); err != nil {
+					log.Log("run", fmt.Sprintf("ERROR: upload failed for %s (file kept locally for the next retry)", dumpFile))
+					failures = append(failures, fmt.Sprintf("%s (SharePoint upload): %v", target, err))
 				} else {
-					log.Log("run", fmt.Sprintf("OneDrive upload succeeded for %s", dumpFile))
-					odUploaded = true
+					log.Log("run", fmt.Sprintf("Upload succeeded for %s", dumpFile))
+					spUploaded = true
+				}
+			} else {
+				log.Log("run", fmt.Sprintf("Dump created: %s (SharePoint upload disabled via SHAREPOINT_ENABLED=false)", dumpFile))
+			}
+
+			if odEnabled {
+				log.Log("run", fmt.Sprintf("Uploading %s to OneDrive...", dumpFile))
+				if up, ok := b.uploaders["onedrive"]; ok {
+					if _, err := up.Upload(env, dumpFile, out.Project, log); err != nil {
+						log.Log("run", fmt.Sprintf("WARNING: OneDrive upload failed for %s (kept locally)", dumpFile))
+						warnings = append(warnings, fmt.Sprintf("%s (OneDrive upload): %v", target, err))
+					} else {
+						log.Log("run", fmt.Sprintf("OneDrive upload succeeded for %s", dumpFile))
+						odUploaded = true
+					}
 				}
 			}
 		}
@@ -427,5 +438,5 @@ func (b *BackupService) Upload(target, envFile, cacheFile, filePath string) (str
 	// process env > .env.cache > .env.
 	env := domain.MergeEnv(localEnv, cacheEnv, b.store.ProcessEnv())
 	log, _ := b.logRes.Resolve(env)
-	return uploader.Upload(env, filePath, log)
+	return uploader.Upload(env, filePath, "", log)
 }

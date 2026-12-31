@@ -188,3 +188,138 @@ func TestFilterLocalBootstrapIgnoresSheetOnlyKeys(t *testing.T) {
 		t.Errorf("ignored = %v, want %s", ignored, want)
 	}
 }
+
+func TestParseDatabaseSpec(t *testing.T) {
+	dbs, wild := ParseDatabaseSpec("  crm , erp, crm ,  ")
+	if wild || strings.Join(dbs, ",") != "crm,erp" {
+		t.Fatalf("got dbs=%v wild=%v, want [crm erp] false", dbs, wild)
+	}
+
+	dbs, wild = ParseDatabaseSpec("*")
+	if !wild || len(dbs) != 0 {
+		t.Fatalf("got dbs=%v wild=%v, want [] true", dbs, wild)
+	}
+
+	dbs, wild = ParseDatabaseSpec("*, postgres, app")
+	if !wild || strings.Join(dbs, ",") != "postgres,app" {
+		t.Fatalf("got dbs=%v wild=%v, want [postgres app] true", dbs, wild)
+	}
+
+	if got := ResolveBaseName(EnvMap{"POSTGRES_DATABASE": "*"}); got != "backup" {
+		t.Errorf("ResolveBaseName(*) = %q, want backup", got)
+	}
+	if got := ResolveBaseName(EnvMap{"POSTGRES_DATABASE": "crm, erp"}); got != "crm" {
+		t.Errorf("ResolveBaseName(crm, erp) = %q, want crm", got)
+	}
+}
+
+func TestResolveMultiInstancesAndTagDisambiguation(t *testing.T) {
+	env := EnvMap{
+		"POSTGRES_ENABLED":    "true",
+		"POSTGRES_NAME":       "crm",
+		"POSTGRES_HOST":       "127.0.0.1",
+		"POSTGRES_PORT":       "5432",
+		"POSTGRES_DATABASE":   "db1, db2",
+		"PG_DUMP_BIN":         "/usr/bin/pg_dump",
+		"POSTGRES_10_ENABLED": "true",
+		"POSTGRES_10_NAME":    "erp",
+		"POSTGRES_10_PORT":    "5440",
+		"POSTGRES_10_DATABASE": "*",
+		"POSTGRES_2_ENABLED":  "true",
+		"POSTGRES_2_NAME":     "CRM", // intentional case-insensitive duplicate of instance 1
+		"POSTGRES_2_PORT":     "5433",
+		"POSTGRES_2_DATABASE": "app",
+		"POSTGRES_2_DUMP_BIN": "/usr/lib/postgresql/17/bin/pg_dump",
+		"POSTGRES_3_ENABLED":  "false",
+		"POSTGRES_3_DATABASE": "ignored",
+	}
+
+	instances := ResolvePostgresInstances(env)
+	if len(instances) != 3 {
+		t.Fatalf("expected 3 enabled postgres instances, got %d: %+v", len(instances), instances)
+	}
+	// Numeric order: 1, 2, 10
+	if instances[0].Index != 1 || instances[1].Index != 2 || instances[2].Index != 10 {
+		t.Fatalf("unexpected instance order: %d, %d, %d", instances[0].Index, instances[1].Index, instances[2].Index)
+	}
+	// Duplicate label disambiguated with _inst<N>
+	if instances[0].Tag != "crm_inst1" || instances[1].Tag != "CRM_inst2" || instances[2].Tag != "erp" {
+		t.Errorf("unexpected tags: %q, %q, %q", instances[0].Tag, instances[1].Tag, instances[2].Tag)
+	}
+	if instances[1].DumpBin != "/usr/lib/postgresql/17/bin/pg_dump" {
+		t.Errorf("expected custom dump bin on instance 2, got %q", instances[1].DumpBin)
+	}
+	if instances[2].DumpBin != "/usr/bin/pg_dump" {
+		t.Errorf("expected instance 10 to inherit PG_DUMP_BIN, got %q", instances[2].DumpBin)
+	}
+
+	// SourceEnabled true when only indexed instance is enabled
+	onlySecond := EnvMap{
+		"MYSQL_ENABLED":     "false",
+		"MYSQL_2_ENABLED":   "true",
+		"MYSQL_2_DATABASE":  "shop",
+		"MONGO_ENABLED":     "false",
+		"MONGO_2_ENABLED":   "true",
+		"MONGO_2_HOST":      "127.0.0.1",
+		"POSTGRES_ENABLED":  "false",
+		"POSTGRES_2_ENABLED": "true",
+		"POSTGRES_2_DATABASE": "pg2",
+	}
+	for _, src := range []string{"postgres", "mysql", "mongo"} {
+		if !SourceEnabled(onlySecond, src) {
+			t.Errorf("expected SourceEnabled(%s) = true when instance 2 is enabled", src)
+		}
+	}
+}
+
+func TestResolveProjectAndProjectFileName(t *testing.T) {
+	projectCases := []struct {
+		name  string
+		label string
+		tag   string
+		db    string
+		want  string
+	}{
+		{"labeled uses tag", "proj-a", "proj-a", "app", "proj-a"},
+		{"duplicate label uses disambiguated tag", "proj-a", "proj-a_inst2", "app", "proj-a_inst2"},
+		{"unlabeled multi-db uses db", "", "", "crm", "crm"},
+		{"unlabeled extra container uses db", "", "inst3", "app", "app"},
+		{"unlabeled full-instance mongo uses tag", "", "inst2", "", "inst2"},
+	}
+	for _, tc := range projectCases {
+		if got := ResolveProject(tc.label, tc.tag, tc.db); got != tc.want {
+			t.Errorf("%s: ResolveProject(%q, %q, %q) = %q, want %q", tc.name, tc.label, tc.tag, tc.db, got, tc.want)
+		}
+	}
+
+	ts := "0800AM_01_01_2027"
+	fileCases := []struct {
+		name    string
+		project string
+		source  string
+		db      string
+		ext     string
+		want    string
+	}{
+		{"project differs from db", "proj-a", "postgres", "app", ".sql.gz", "proj-a_postgres_app_0800AM_01_01_2027.sql.gz"},
+		{"project equals db omits db", "kol", "postgres", "kol", ".sql.gz", "kol_postgres_0800AM_01_01_2027.sql.gz"},
+		{"project equals db case-insensitive", "kol", "mysql", "KOL", ".sql.gz", "kol_mysql_0800AM_01_01_2027.sql.gz"},
+		{"dash vs underscore keeps db", "adserver-dsp", "postgres", "adserver_dsp", ".sql.gz", "adserver-dsp_postgres_adserver_dsp_0800AM_01_01_2027.sql.gz"},
+		{"empty db mongo full", "inst2", "mongo", "", ".archive.gz", "inst2_mongo_0800AM_01_01_2027.archive.gz"},
+	}
+	for _, tc := range fileCases {
+		if got := ProjectFileName(tc.project, tc.source, tc.db, ts, tc.ext); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	if !IsPostgresSystemDB("template0") || !IsPostgresSystemDB("postgres") || IsPostgresSystemDB("crm") {
+		t.Error("unexpected IsPostgresSystemDB result")
+	}
+	if !IsMySQLSystemDB("information_schema") || !IsMySQLSystemDB("MYSQL") || IsMySQLSystemDB("shop") {
+		t.Error("unexpected IsMySQLSystemDB result")
+	}
+	if !IsMongoSystemDB("admin") || !IsMongoSystemDB("local") || !IsMongoSystemDB("config") || IsMongoSystemDB("app") {
+		t.Error("unexpected IsMongoSystemDB result")
+	}
+}

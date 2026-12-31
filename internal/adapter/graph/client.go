@@ -330,7 +330,18 @@ func NewSharePointUploader(client *Client) *SharePointUploader {
 
 func (u *SharePointUploader) Name() string { return "sharepoint" }
 
-func (u *SharePointUploader) Upload(env domain.EnvMap, filePath string, log usecase.Logger) (string, error) {
+func buildRemotePath(folder, subDir, fileName string) string {
+	var parts []string
+	for _, p := range []string{folder, subDir} {
+		if p = strings.Trim(strings.TrimSpace(p), "/"); p != "" {
+			parts = append(parts, p)
+		}
+	}
+	parts = append(parts, fileName)
+	return strings.Join(parts, "/")
+}
+
+func (u *SharePointUploader) Upload(env domain.EnvMap, filePath, subDir string, log usecase.Logger) (string, error) {
 	absPath, err := filepath.Abs(filePath)
 	if err != nil {
 		return "", err
@@ -341,11 +352,7 @@ func (u *SharePointUploader) Upload(env domain.EnvMap, filePath string, log usec
 		return "", err
 	}
 
-	folder := strings.Trim(strings.TrimSpace(env.Get("SHAREPOINT_FOLDER")), "/")
-	remotePath := filepath.Base(absPath)
-	if folder != "" {
-		remotePath = folder + "/" + remotePath
-	}
+	remotePath := buildRemotePath(env.Get("SHAREPOINT_FOLDER"), subDir, filepath.Base(absPath))
 
 	token, err := u.client.getAccessToken(env)
 	if err != nil {
@@ -379,7 +386,7 @@ func NewOneDriveUploader(client *Client) *OneDriveUploader {
 
 func (u *OneDriveUploader) Name() string { return "onedrive" }
 
-func (u *OneDriveUploader) Upload(env domain.EnvMap, filePath string, log usecase.Logger) (string, error) {
+func (u *OneDriveUploader) Upload(env domain.EnvMap, filePath, subDir string, log usecase.Logger) (string, error) {
 	absPath, err := filepath.Abs(filePath)
 	if err != nil {
 		return "", err
@@ -390,11 +397,7 @@ func (u *OneDriveUploader) Upload(env domain.EnvMap, filePath string, log usecas
 		return "", err
 	}
 
-	folder := strings.Trim(env.GetOrDefault("ONEDRIVE_FOLDER", "AutoBackup"), "/")
-	remotePath := filepath.Base(absPath)
-	if folder != "" {
-		remotePath = folder + "/" + remotePath
-	}
+	remotePath := buildRemotePath(env.GetOrDefault("ONEDRIVE_FOLDER", "AutoBackup"), subDir, filepath.Base(absPath))
 
 	token, err := u.client.getAccessToken(env)
 	if err != nil {

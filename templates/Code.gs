@@ -59,31 +59,34 @@ const SERVER_TEMPLATE = [
 
   { kind: 'section', label: '# --- PostgreSQL ---' },
   { kind: 'flag', key: 'POSTGRES_ENABLED', value: false, group: 'postgres', desc: 'Tick để backup PostgreSQL trên server này' },
+  { kind: 'default', key: 'POSTGRES_NAME', value: '', group: 'postgres', desc: 'Tên project: đứng đầu tên file backup và là thư mục con trên SharePoint/OneDrive (vd: crm). Để trống = dùng tên DB' },
   { kind: 'default', key: 'POSTGRES_HOST', value: '127.0.0.1', group: 'postgres', desc: 'Host PostgreSQL' },
   { kind: 'default', key: 'POSTGRES_PORT', value: '5432', group: 'postgres', desc: 'Port PostgreSQL' },
   { kind: 'input', key: 'POSTGRES_USER', value: '', group: 'postgres', desc: 'User có quyền pg_dump (bắt buộc khi bật PostgreSQL)' },
   { kind: 'input', key: 'POSTGRES_PASS', value: '', group: 'postgres', desc: 'Mật khẩu PostgreSQL (bắt buộc khi bật PostgreSQL)' },
-  { kind: 'input', key: 'POSTGRES_DATABASE', value: '', group: 'postgres', desc: 'Tên database PostgreSQL cần backup' },
+  { kind: 'input', key: 'POSTGRES_DATABASE', value: '', group: 'postgres', desc: 'Tên DB cần backup: 1 DB, nhiều DB cách nhau dấu phẩy (db1,db2), hoặc * để lấy mọi user DB (cần psql)' },
   { kind: 'default', key: 'PG_DUMP_BIN', value: 'pg_dump', group: 'postgres', desc: 'Đường dẫn binary pg_dump (chạy: which pg_dump)' },
 
   { kind: 'section', label: '# --- MySQL / MariaDB ---' },
   { kind: 'flag', key: 'MYSQL_ENABLED', value: false, group: 'mysql', desc: 'Tick để backup MySQL/MariaDB trên server này' },
+  { kind: 'default', key: 'MYSQL_NAME', value: '', group: 'mysql', desc: 'Tên project: đứng đầu tên file backup và là thư mục con trên SharePoint/OneDrive (vd: shop). Để trống = dùng tên DB' },
   { kind: 'default', key: 'MYSQL_HOST', value: '127.0.0.1', group: 'mysql', desc: 'Host MySQL/MariaDB' },
   { kind: 'default', key: 'MYSQL_PORT', value: '3306', group: 'mysql', desc: 'Port MySQL/MariaDB' },
   { kind: 'input', key: 'MYSQL_USER', value: '', group: 'mysql', desc: 'User có quyền mysqldump (bắt buộc khi bật MySQL)' },
   { kind: 'input', key: 'MYSQL_PASS', value: '', group: 'mysql', desc: 'Mật khẩu MySQL/MariaDB (bắt buộc khi bật MySQL)' },
-  { kind: 'input', key: 'MYSQL_DATABASE', value: '', group: 'mysql', desc: 'Tên database MySQL/MariaDB cần backup' },
+  { kind: 'input', key: 'MYSQL_DATABASE', value: '', group: 'mysql', desc: 'Tên DB cần backup: 1 DB, nhiều DB cách nhau dấu phẩy (db1,db2), hoặc * để lấy mọi user DB (cần mysql/mariadb)' },
   { kind: 'default', key: 'MYSQL_DUMP_BIN', value: 'mysqldump', group: 'mysql', desc: 'mysqldump hoặc mariadb-dump (chạy: which mysqldump)' },
 
   { kind: 'section', label: '# --- MongoDB ---' },
   { kind: 'flag', key: 'MONGO_ENABLED', value: false, group: 'mongo', desc: 'Tick để backup MongoDB trên server này' },
+  { kind: 'default', key: 'MONGO_NAME', value: '', group: 'mongo', desc: 'Tên project: đứng đầu tên file backup và là thư mục con trên SharePoint/OneDrive (vd: logs). Để trống = dùng tên DB' },
   { kind: 'default', key: 'MONGO_URI', value: '', group: 'mongo', desc: 'Dùng MONGO_URI HOẶC điền các ô host/port/user/pass bên dưới' },
   { kind: 'default', key: 'MONGO_HOST', value: '127.0.0.1', group: 'mongo', desc: 'Host MongoDB (bỏ qua nếu dùng MONGO_URI)' },
   { kind: 'default', key: 'MONGO_PORT', value: '27017', group: 'mongo', desc: 'Port MongoDB (bỏ qua nếu dùng MONGO_URI)' },
   { kind: 'default', key: 'MONGO_USER', value: '', group: 'mongo', desc: 'User MongoDB (để trống nếu không bật auth hoặc dùng MONGO_URI)' },
   { kind: 'default', key: 'MONGO_PASS', value: '', group: 'mongo', desc: 'Mật khẩu MongoDB (để trống nếu không bật auth hoặc dùng MONGO_URI)' },
   { kind: 'default', key: 'MONGO_AUTH_DB', value: 'admin', group: 'mongo', desc: 'Authentication DB của MongoDB (mặc định: admin)' },
-  { kind: 'default', key: 'MONGO_DATABASE', value: '', group: 'mongo', desc: 'Để trống để dump toàn bộ database trên instance MongoDB' },
+  { kind: 'default', key: 'MONGO_DATABASE', value: '', group: 'mongo', desc: 'Để trống = gộp toàn bộ instance vào 1 file; điền db1,db2 hoặc * (cần mongosh) = tách mỗi DB ra 1 file riêng' },
   { kind: 'default', key: 'MONGO_DUMP_BIN', value: 'mongodump', group: 'mongo', desc: 'Đường dẫn binary mongodump (chạy: which mongodump)' },
 
   { kind: 'section', label: '# --- Nginx (luôn loại bỏ SSL, còn lại backup hết) ---' },
@@ -123,6 +126,151 @@ const SERVER_TEMPLATE = [
   { kind: 'input', key: 'TELEGRAM_BOT_TOKEN', value: '', group: 'telegram', desc: 'Bot Token tạo từ @BotFather (bắt buộc khi bật Telegram)' },
   { kind: 'input', key: 'TELEGRAM_CHAT_ID', value: '', group: 'telegram', desc: 'ID của Group Telegram đã thêm bot vào, vd: -1001234567890 (bắt buộc khi bật Telegram)' },
 ];
+
+// Definitions for extra indexed DB instances (POSTGRES_2_*, MYSQL_2_*, MONGO_2_*...).
+// Uses "field" (not "key") so template_test.go only checks top-level SERVER_TEMPLATE keys.
+const EXTRA_DB_SPECS = {
+  postgres: {
+    prefix: 'POSTGRES',
+    title: 'PostgreSQL',
+    baseKeys: ['POSTGRES_', 'PG_DUMP_BIN'],
+    fields: [
+      { kind: 'flag', field: 'ENABLED', value: true, desc: 'Tick để backup cụm PostgreSQL này' },
+      { kind: 'default', field: 'NAME', value: '', desc: 'Tên project: đứng đầu tên file backup và là thư mục con trên SharePoint/OneDrive (vd: project-b). Để trống = dùng tên DB' },
+      { kind: 'default', field: 'HOST', value: '127.0.0.1', desc: 'Host PostgreSQL (vd: 127.0.0.1)' },
+      { kind: 'default', field: 'PORT', value: '5432', desc: 'Port đã map ra host của container PostgreSQL (vd: 5433)' },
+      { kind: 'input', field: 'USER', value: '', desc: 'User có quyền pg_dump (bắt buộc khi bật)' },
+      { kind: 'input', field: 'PASS', value: '', desc: 'Mật khẩu PostgreSQL (bắt buộc khi bật)' },
+      { kind: 'input', field: 'DATABASE', value: '', desc: 'Tên DB: 1 DB, nhiều DB cách nhau dấu phẩy (db1,db2), hoặc * (cần psql)' },
+      { kind: 'default', field: 'DUMP_BIN', value: '', desc: 'Tùy chọn: Để trống = dùng chung PG_DUMP_BIN; điền nếu container cần bản pg_dump riêng' },
+    ],
+  },
+  mysql: {
+    prefix: 'MYSQL',
+    title: 'MySQL / MariaDB',
+    baseKeys: ['MYSQL_'],
+    fields: [
+      { kind: 'flag', field: 'ENABLED', value: true, desc: 'Tick để backup cụm MySQL/MariaDB này' },
+      { kind: 'default', field: 'NAME', value: '', desc: 'Tên project: đứng đầu tên file backup và là thư mục con trên SharePoint/OneDrive (vd: shop-b). Để trống = dùng tên DB' },
+      { kind: 'default', field: 'HOST', value: '127.0.0.1', desc: 'Host MySQL/MariaDB (vd: 127.0.0.1)' },
+      { kind: 'default', field: 'PORT', value: '3306', desc: 'Port đã map ra host của container MySQL/MariaDB (vd: 3307)' },
+      { kind: 'input', field: 'USER', value: '', desc: 'User có quyền mysqldump (bắt buộc khi bật)' },
+      { kind: 'input', field: 'PASS', value: '', desc: 'Mật khẩu MySQL/MariaDB (bắt buộc khi bật)' },
+      { kind: 'input', field: 'DATABASE', value: '', desc: 'Tên DB: 1 DB, nhiều DB cách nhau dấu phẩy (db1,db2), hoặc * (cần mysql/mariadb)' },
+      { kind: 'default', field: 'DUMP_BIN', value: '', desc: 'Tùy chọn: Để trống = dùng chung MYSQL_DUMP_BIN; điền nếu cần binary riêng' },
+    ],
+  },
+  mongo: {
+    prefix: 'MONGO',
+    title: 'MongoDB',
+    baseKeys: ['MONGO_'],
+    fields: [
+      { kind: 'flag', field: 'ENABLED', value: true, desc: 'Tick để backup cụm MongoDB này' },
+      { kind: 'default', field: 'NAME', value: '', desc: 'Tên project: đứng đầu tên file backup và là thư mục con trên SharePoint/OneDrive (vd: logs-b). Để trống = dùng tên DB' },
+      { kind: 'default', field: 'URI', value: '', desc: 'Dùng URI HOẶC điền các ô HOST/PORT/USER/PASS bên dưới' },
+      { kind: 'default', field: 'HOST', value: '127.0.0.1', desc: 'Host MongoDB (bỏ qua nếu dùng URI)' },
+      { kind: 'default', field: 'PORT', value: '27017', desc: 'Port đã map ra host của container MongoDB (vd: 27018)' },
+      { kind: 'default', field: 'USER', value: '', desc: 'User MongoDB (để trống nếu không bật auth hoặc dùng URI)' },
+      { kind: 'default', field: 'PASS', value: '', desc: 'Mật khẩu MongoDB (để trống nếu không bật auth hoặc dùng URI)' },
+      { kind: 'default', field: 'AUTH_DB', value: 'admin', desc: 'Authentication DB của MongoDB (mặc định: admin)' },
+      { kind: 'default', field: 'DATABASE', value: '', desc: 'Để trống = gộp toàn bộ instance; điền db1,db2 hoặc * (cần mongosh) = tách từng DB' },
+      { kind: 'default', field: 'DUMP_BIN', value: '', desc: 'Tùy chọn: Để trống = dùng chung MONGO_DUMP_BIN; điền nếu cần binary riêng' },
+    ],
+  },
+};
+
+function parseExtraDbKey_(rawKey) {
+  const match = /^(POSTGRES|MYSQL|MONGO)_([2-9]|[1-9][0-9]+)_([A-Z0-9_]+)$/.exec(String(rawKey || '').trim());
+  if (!match) {
+    return null;
+  }
+  const engine = match[1].toLowerCase();
+  const index = Number(match[2]);
+  const field = match[3];
+  const spec = EXTRA_DB_SPECS[engine];
+  if (!spec) {
+    return null;
+  }
+  for (let i = 0; i < spec.fields.length; i++) {
+    if (spec.fields[i].field === field) {
+      return {
+        engine: engine,
+        index: index,
+        field: field,
+        group: engine + '_' + index,
+        kind: spec.fields[i].kind,
+        value: spec.fields[i].value,
+        desc: spec.fields[i].desc,
+      };
+    }
+  }
+  return null;
+}
+
+function nextExtraDbIndex_(values, engine) {
+  const spec = EXTRA_DB_SPECS[engine];
+  if (!spec) {
+    return 2;
+  }
+  let maxIndex = 1;
+  if (Array.isArray(values)) {
+    for (let i = 0; i < values.length; i++) {
+      const parsed = parseExtraDbKey_(values[i][0]);
+      if (parsed && parsed.engine === engine && parsed.index > maxIndex) {
+        maxIndex = parsed.index;
+      }
+    }
+  }
+  return maxIndex + 1;
+}
+
+function findInsertRowForEngine_(values, engine) {
+  const spec = EXTRA_DB_SPECS[engine];
+  if (!spec || !Array.isArray(values) || values.length === 0) {
+    return 0;
+  }
+  let lastRow = 0;
+  for (let i = 1; i < values.length; i++) {
+    const rawKey = String(values[i][0] === undefined || values[i][0] === null ? '' : values[i][0]).trim();
+    if (!rawKey) {
+      continue;
+    }
+    for (let j = 0; j < spec.baseKeys.length; j++) {
+      const prefix = spec.baseKeys[j];
+      if (rawKey === prefix || rawKey.indexOf(prefix) === 0) {
+        lastRow = i + 1;
+        break;
+      }
+    }
+  }
+  return lastRow;
+}
+
+function buildExtraDbInstanceRows_(engine, index, label) {
+  const spec = EXTRA_DB_SPECS[engine];
+  if (!spec) {
+    return [];
+  }
+  const cleanLabel = String(label || '').trim();
+  const sectionTitle = cleanLabel
+    ? '# --- ' + spec.title + ' #' + index + ' (' + cleanLabel + ') ---'
+    : '# --- ' + spec.title + ' #' + index + ' ---';
+  const rows = [[sectionTitle, '', '']];
+  for (let i = 0; i < spec.fields.length; i++) {
+    const item = spec.fields[i];
+    const fullKey = spec.prefix + '_' + index + '_' + item.field;
+    const val = item.field === 'NAME' ? cleanLabel : item.value;
+    rows.push([fullKey, val, item.desc || '']);
+  }
+  return rows;
+}
+
+function resolveTemplateItem_(rawKey, templateByKey) {
+  if (templateByKey[rawKey]) {
+    return templateByKey[rawKey];
+  }
+  return parseExtraDbKey_(rawKey);
+}
 
 function jsonResponse_(payload) {
   return ContentService
@@ -434,13 +582,74 @@ function doPost(e) {
 }
 
 function onOpen() {
-  SpreadsheetApp.getUi()
-    .createMenu('Auto-Backup')
+  const ui = SpreadsheetApp.getUi();
+  const addDbMenu = ui
+    .createMenu('Thêm cụm Database (Docker / Multi-DB)')
+    .addItem('PostgreSQL (POSTGRES_N_*)', 'addPostgresInstance')
+    .addItem('MySQL / MariaDB (MYSQL_N_*)', 'addMySQLInstance')
+    .addItem('MongoDB (MONGO_N_*)', 'addMongoInstance');
+
+  ui.createMenu('Auto-Backup')
     .addItem('Tạo tab server mới', 'createServerTab')
+    .addSubMenu(addDbMenu)
     .addItem('Bổ sung biến còn thiếu vào tab hiện tại', 'syncServerTemplateToActiveSheet')
     .addSeparator()
     .addItem('Init _access tab', 'initAccessSheet')
     .addToUi();
+}
+
+function addPostgresInstance() {
+  promptAndInsertExtraDbInstance_('postgres');
+}
+
+function addMySQLInstance() {
+  promptAndInsertExtraDbInstance_('mysql');
+}
+
+function addMongoInstance() {
+  promptAndInsertExtraDbInstance_('mongo');
+}
+
+function promptAndInsertExtraDbInstance_(engine) {
+  const ui = SpreadsheetApp.getUi();
+  const sheet = SpreadsheetApp.getActiveSpreadsheet().getActiveSheet();
+  const sheetName = sheet.getName();
+  if (sheetName.indexOf(SYSTEM_TAB_PREFIX) === 0) {
+    ui.alert('Không thể thêm cụm database vào tab hệ thống "' + sheetName + '".');
+    return;
+  }
+
+  const spec = EXTRA_DB_SPECS[engine];
+  const response = ui.prompt(
+    'Thêm cụm ' + spec.title,
+    'Nhập tên project cho cụm ' + spec.title + ' (đứng đầu tên file backup và là thư mục con trên cloud, vd: crm; để trống = dùng tên DB):',
+    ui.ButtonSet.OK_CANCEL
+  );
+  if (response.getSelectedButton() !== ui.Button.OK) {
+    return;
+  }
+
+  const result = insertExtraDbInstance_(sheet, engine, response.getResponseText());
+  ui.alert('Đã thêm cụm ' + spec.prefix + '_' + result.index + '_* (' + result.rowsAdded + ' dòng) vào tab "' + sheetName + '".');
+}
+
+function insertExtraDbInstance_(sheet, engine, label) {
+  const values = sheet.getDataRange().getValues();
+  const index = nextExtraDbIndex_(values, engine);
+  const newRows = buildExtraDbInstanceRows_(engine, index, label);
+  const insertAfter = findInsertRowForEngine_(values, engine);
+  const lastRow = sheet.getLastRow();
+
+  if (insertAfter > 0 && insertAfter < lastRow) {
+    sheet.insertRowsAfter(insertAfter, newRows.length);
+    sheet.getRange(insertAfter + 1, 1, newRows.length, SERVER_HEADERS.length).setValues(newRows);
+  } else {
+    const startRow = lastRow + 1;
+    sheet.getRange(startRow, 1, newRows.length, SERVER_HEADERS.length).setValues(newRows);
+  }
+
+  applyServerTemplate_(sheet, sheet.getName());
+  return { index: index, rowsAdded: newRows.length };
 }
 
 function createServerTab() {
@@ -540,6 +749,8 @@ function applyServerTemplate_(sheet, serverName) {
     .setBackground('#e8eaed');
 
   const rowByKey = {};
+  const flagRowByGroup = {};
+  const inputEntries = [];
   for (let i = 1; i < allValues.length; i++) {
     const rowNum = i + 1;
     const rawKey = String(allValues[i][0] === undefined || allValues[i][0] === null ? '' : allValues[i][0]).trim();
@@ -555,13 +766,16 @@ function applyServerTemplate_(sheet, serverName) {
     }
 
     rowByKey[rawKey] = rowNum;
-    const item = templateByKey[rawKey];
+    const item = resolveTemplateItem_(rawKey, templateByKey);
     if (!item) {
       continue;
     }
 
     const valueCell = sheet.getRange(rowNum, 2);
     if (item.kind === 'flag') {
+      if (item.group) {
+        flagRowByGroup[item.group] = rowNum;
+      }
       const cur = allValues[i][1];
       if (typeof cur === 'string') {
         const lower = cur.trim().toLowerCase();
@@ -576,6 +790,7 @@ function applyServerTemplate_(sheet, serverName) {
       valueCell.setNumberFormat('@');
       if (item.kind === 'input') {
         valueCell.setBackground('#fff8d6');
+        inputEntries.push({ rowNum: rowNum, group: item.group });
       } else if (item.kind === 'note') {
         valueCell.setBackground('#eef5ff');
       }
@@ -589,32 +804,14 @@ function applyServerTemplate_(sheet, serverName) {
   }
 
   // Highlight required input cells red when their controlling flag is enabled and the value is empty.
-  const flagRowByGroup = {
-    postgres: rowByKey.POSTGRES_ENABLED,
-    mysql: rowByKey.MYSQL_ENABLED,
-    mongo: rowByKey.MONGO_ENABLED,
-    nginx: rowByKey.NGINX_ENABLED,
-    sharepoint: rowByKey.SHAREPOINT_ENABLED,
-    onedrive: rowByKey.ONEDRIVE_ENABLED,
-    discord: rowByKey.DISCORD_ENABLED,
-    telegram: rowByKey.TELEGRAM_ENABLED,
-  };
   const rules = [];
-  for (let i = 0; i < SERVER_TEMPLATE.length; i++) {
-    const item = SERVER_TEMPLATE[i];
-    if (item.kind !== 'input') {
-      continue;
-    }
-    const rowNum = rowByKey[item.key];
-    if (!rowNum) {
-      continue;
-    }
-
+  for (let i = 0; i < inputEntries.length; i++) {
+    const entry = inputEntries[i];
     let formula = '';
-    if (item.group === 'azure' && flagRowByGroup.sharepoint && flagRowByGroup.onedrive) {
-      formula = '=AND(OR($B$' + flagRowByGroup.sharepoint + '=TRUE,$B$' + flagRowByGroup.onedrive + '=TRUE),$B' + rowNum + '="")';
-    } else if (flagRowByGroup[item.group]) {
-      formula = '=AND($B$' + flagRowByGroup[item.group] + '=TRUE,$B' + rowNum + '="")';
+    if (entry.group === 'azure' && flagRowByGroup.sharepoint && flagRowByGroup.onedrive) {
+      formula = '=AND(OR($B$' + flagRowByGroup.sharepoint + '=TRUE,$B$' + flagRowByGroup.onedrive + '=TRUE),$B' + entry.rowNum + '="")';
+    } else if (flagRowByGroup[entry.group]) {
+      formula = '=AND($B$' + flagRowByGroup[entry.group] + '=TRUE,$B' + entry.rowNum + '="")';
     }
     if (!formula) {
       continue;
@@ -624,7 +821,7 @@ function applyServerTemplate_(sheet, serverName) {
       SpreadsheetApp.newConditionalFormatRule()
         .whenFormulaSatisfied(formula)
         .setBackground('#f4cccc')
-        .setRanges([sheet.getRange(rowNum, 2)])
+        .setRanges([sheet.getRange(entry.rowNum, 2)])
         .build()
     );
   }

@@ -29,14 +29,21 @@ type SheetClient interface {
 	GetProjectEnv(url, clientID, token, worksheet string) (map[string]any, error)
 }
 
+type DumpOutput struct {
+	Target   string
+	Project  string
+	FilePath string
+	Err      error
+}
+
 type Dumper interface {
 	Name() string
-	Dump(req domain.DumpRequest, log Logger) (string, error)
+	Dump(req domain.DumpRequest, log Logger) []DumpOutput
 }
 
 type Uploader interface {
 	Name() string
-	Upload(env domain.EnvMap, filePath string, log Logger) (string, error)
+	Upload(env domain.EnvMap, filePath, subDir string, log Logger) (string, error)
 }
 
 type RetentionPruner interface {

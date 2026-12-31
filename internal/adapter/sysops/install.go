@@ -91,15 +91,30 @@ func (s *SystemdInstaller) Install(dryRun bool, out io.Writer) error {
 	} else {
 		fmt.Fprintln(out, "  [warn] pg_dump not found in PATH (install postgresql-client if backing up PostgreSQL)")
 	}
+	if commandExists("psql") {
+		ok("psql available (for POSTGRES_DATABASE=*)")
+	} else {
+		fmt.Fprintln(out, "  [info] psql not found in PATH (needed only when using POSTGRES_DATABASE=*)")
+	}
 	if commandExists("mysqldump") || commandExists("mariadb-dump") {
 		ok("mysqldump/mariadb-dump available")
 	} else {
 		fmt.Fprintln(out, "  [warn] mysqldump/mariadb-dump not found in PATH (install mysql-client/mariadb-client if backing up MySQL)")
 	}
+	if commandExists("mysql") || commandExists("mariadb") {
+		ok("mysql/mariadb client available (for MYSQL_DATABASE=*)")
+	} else {
+		fmt.Fprintln(out, "  [info] mysql/mariadb client not found in PATH (needed only when using MYSQL_DATABASE=*)")
+	}
 	if commandExists("mongodump") {
 		ok("mongodump available")
 	} else {
 		fmt.Fprintln(out, "  [warn] mongodump not found in PATH (install mongodb-database-tools if backing up MongoDB)")
+	}
+	if commandExists("mongosh") || commandExists("mongo") {
+		ok("mongosh/mongo available (for MONGO_DATABASE=*)")
+	} else {
+		fmt.Fprintln(out, "  [info] mongosh/mongo not found in PATH (needed only when using MONGO_DATABASE=*; empty MONGO_DATABASE does not require it)")
 	}
 
 	if isDirWritable("/var/log") {

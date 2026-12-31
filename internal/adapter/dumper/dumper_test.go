@@ -3,6 +3,7 @@ package dumper
 import (
 	"archive/tar"
 	"compress/gzip"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -182,7 +183,7 @@ func TestDumpNginxExcludesSSLAndCustom(t *testing.T) {
 		}
 	}
 
-	dst, err := NewNginx().Dump(domain.DumpRequest{
+	outs := NewNginx().Dump(domain.DumpRequest{
 		BackupDir: backupDir,
 		BaseName:  "scorex",
 		Timestamp: "0800AM_30_12_2026",
@@ -191,9 +192,10 @@ func TestDumpNginxExcludesSSLAndCustom(t *testing.T) {
 			"NGINX_EXCLUDE":    "*.bak, snippets/secret*",
 		},
 	}, log)
-	if err != nil {
-		t.Fatalf("NginxDumper.Dump failed: %v", err)
+	if len(outs) != 1 || outs[0].Err != nil {
+		t.Fatalf("NginxDumper.Dump failed: %+v", outs)
 	}
+	dst := outs[0].FilePath
 
 	f, err := os.Open(dst)
 	if err != nil {
@@ -253,5 +255,222 @@ func TestDumpNginxExcludesSSLAndCustom(t *testing.T) {
 	logData, _ := os.ReadFile(logPath)
 	if !strings.Contains(string(logData), "excluded ") || !strings.Contains(string(logData), "SSL entries") {
 		t.Errorf("expected SSL exclusion summary in log, got:\n%s", string(logData))
+	}
+}
+
+func TestHelperCLIProcess(t *testing.T) {
+	if os.Getenv("GO_WANT_DUMPER_HELPER") != "1" {
+		return
+	}
+	mode := os.Getenv("HELPER_TOOL")
+	switch mode {
+	case "psql-list":
+		fmt.Println("template0")
+		fmt.Println("template1")
+		fmt.Println("postgres")
+		fmt.Println("crm")
+		fmt.Println("erp")
+	case "mysql-list":
+		fmt.Println("information_schema")
+		fmt.Println("mysql")
+		fmt.Println("performance_schema")
+		fmt.Println("sys")
+		fmt.Println("shop")
+		fmt.Println("blog")
+	case "mongosh-list":
+		var scriptPath string
+		for _, a := range os.Args[1:] {
+			if strings.HasSuffix(a, ".js") {
+				scriptPath = a
+			}
+			if strings.Contains(a, "secret-pass") {
+				fmt.Fprintln(os.Stderr, "password leaked in mongosh argv")
+				os.Exit(3)
+			}
+		}
+		if scriptPath == "" {
+			fmt.Fprintln(os.Stderr, "missing script path")
+			os.Exit(2)
+		}
+		raw, err := os.ReadFile(scriptPath)
+		if err != nil || !strings.Contains(string(raw), "listDatabases") {
+			fmt.Fprintf(os.Stderr, "unexpected mongo list script: %v\n%s\n", err, string(raw))
+			os.Exit(4)
+		}
+		fmt.Println("admin")
+		fmt.Println("local")
+		fmt.Println("config")
+		fmt.Println("orders")
+		fmt.Println("users")
+	case "dump-ok":
+		fmt.Printf("DUMP OK args=%s\n", strings.Join(os.Args[1:], " "))
+	default:
+		fmt.Fprintf(os.Stderr, "unknown mode %s\n", mode)
+		os.Exit(1)
+	}
+	os.Exit(0)
+}
+
+func writeFakeCLI(t *testing.T, dir, name, toolMode string) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		script := filepath.Join(dir, name+".cmd")
+		content := fmt.Sprintf("@echo off\r\nset GO_WANT_DUMPER_HELPER=1\r\nset HELPER_TOOL=%s\r\n\"%s\" -test.run=TestHelperCLIProcess -- %%*\r\n", toolMode, exe)
+		if err := os.WriteFile(script, []byte(content), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return script
+	}
+	script := filepath.Join(dir, name)
+	content := fmt.Sprintf("#!/bin/sh\nGO_WANT_DUMPER_HELPER=1 HELPER_TOOL=%s exec '%s' -test.run=TestHelperCLIProcess -- \"$@\"\n", toolMode, exe)
+	if err := os.WriteFile(script, []byte(content), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return script
+}
+
+func TestWildcardAndMultiDatabaseDumpers(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	backupDir := filepath.Join(dir, "dumps")
+	_ = os.MkdirAll(binDir, 0o755)
+	_ = os.MkdirAll(backupDir, 0o755)
+
+	pgDumpBin := writeFakeCLI(t, binDir, "pg_dump", "dump-ok")
+	_ = writeFakeCLI(t, binDir, "psql", "psql-list")
+	mysqlDumpBin := writeFakeCLI(t, binDir, "mysqldump", "dump-ok")
+	_ = writeFakeCLI(t, binDir, "mysql", "mysql-list")
+	mongoDumpBin := writeFakeCLI(t, binDir, "mongodump", "dump-ok")
+	_ = writeFakeCLI(t, binDir, "mongosh", "mongosh-list")
+
+	log := envfile.NewFileLogger(filepath.Join(dir, "test.log"), time.Now)
+	ts := "0800AM_01_01_2027"
+
+	// 1. Postgres wildcard (* + explicit postgres) -> crm, erp, postgres (template0/template1 excluded)
+	pgOuts := NewPostgres().Dump(domain.DumpRequest{
+		BackupDir: backupDir,
+		BaseName:  "vps",
+		Timestamp: ts,
+		Env: domain.EnvMap{
+			"POSTGRES_ENABLED":  "true",
+			"POSTGRES_HOST":     "127.0.0.1",
+			"POSTGRES_PORT":     "5432",
+			"POSTGRES_USER":     "admin",
+			"POSTGRES_PASS":     "secret-pass",
+			"POSTGRES_DATABASE": "*, postgres",
+			"PG_DUMP_BIN":       pgDumpBin,
+		},
+	}, log)
+	if len(pgOuts) != 3 {
+		t.Fatalf("expected 3 postgres outputs (crm, erp, postgres), got %+v", pgOuts)
+	}
+	wantPG := []struct {
+		project string
+		file    string
+	}{
+		{"crm", "crm_postgres_" + ts + ".sql.gz"},
+		{"erp", "erp_postgres_" + ts + ".sql.gz"},
+		{"postgres", "postgres_postgres_" + ts + ".sql.gz"},
+	}
+	for i, w := range wantPG {
+		if pgOuts[i].Err != nil || pgOuts[i].Project != w.project || filepath.Base(pgOuts[i].FilePath) != w.file {
+			t.Errorf("pg[%d] = (project=%q, file=%q, err=%v), want (%q, %q)", i, pgOuts[i].Project, filepath.Base(pgOuts[i].FilePath), pgOuts[i].Err, w.project, w.file)
+		}
+	}
+
+	// 2. MySQL wildcard -> shop, blog (system DBs excluded)
+	myOuts := NewMySQL().Dump(domain.DumpRequest{
+		BackupDir: backupDir,
+		BaseName:  "vps",
+		Timestamp: ts,
+		Env: domain.EnvMap{
+			"MYSQL_ENABLED":  "true",
+			"MYSQL_HOST":     "127.0.0.1",
+			"MYSQL_PORT":     "3306",
+			"MYSQL_USER":     "root",
+			"MYSQL_PASS":     "secret-pass",
+			"MYSQL_DATABASE": "*",
+			"MYSQL_DUMP_BIN": mysqlDumpBin,
+		},
+	}, log)
+	if len(myOuts) != 2 {
+		t.Fatalf("expected 2 mysql outputs (shop, blog), got %+v", myOuts)
+	}
+	wantMy := []struct {
+		project string
+		file    string
+	}{
+		{"shop", "shop_mysql_" + ts + ".sql.gz"},
+		{"blog", "blog_mysql_" + ts + ".sql.gz"},
+	}
+	for i, w := range wantMy {
+		if myOuts[i].Err != nil || myOuts[i].Project != w.project || filepath.Base(myOuts[i].FilePath) != w.file {
+			t.Errorf("mysql[%d] = (project=%q, file=%q, err=%v), want (%q, %q)", i, myOuts[i].Project, filepath.Base(myOuts[i].FilePath), myOuts[i].Err, w.project, w.file)
+		}
+	}
+
+	// 3. MongoDB wildcard -> orders, users (admin/local/config excluded; password never in argv)
+	mgOuts := NewMongo().Dump(domain.DumpRequest{
+		BackupDir: backupDir,
+		BaseName:  "vps",
+		Timestamp: ts,
+		Env: domain.EnvMap{
+			"MONGO_ENABLED":  "true",
+			"MONGO_HOST":     "127.0.0.1",
+			"MONGO_PORT":     "27017",
+			"MONGO_USER":     "root",
+			"MONGO_PASS":     "secret-pass",
+			"MONGO_AUTH_DB":  "admin",
+			"MONGO_DATABASE": "*",
+			"MONGO_DUMP_BIN": mongoDumpBin,
+		},
+	}, log)
+	if len(mgOuts) != 2 {
+		t.Fatalf("expected 2 mongo outputs (orders, users), got %+v", mgOuts)
+	}
+	wantMg := []struct {
+		project string
+		file    string
+	}{
+		{"orders", "orders_mongo_" + ts + ".archive.gz"},
+		{"users", "users_mongo_" + ts + ".archive.gz"},
+	}
+	for i, w := range wantMg {
+		if mgOuts[i].Err != nil || mgOuts[i].Project != w.project || filepath.Base(mgOuts[i].FilePath) != w.file {
+			t.Errorf("mongo[%d] = (project=%q, file=%q, err=%v), want (%q, %q)", i, mgOuts[i].Project, filepath.Base(mgOuts[i].FilePath), mgOuts[i].Err, w.project, w.file)
+		}
+	}
+}
+
+func TestMongoListScriptFilePermissionsAndContent(t *testing.T) {
+	p, err := WriteMongoListScriptFile(domain.MongoInstance{
+		Host:   "127.0.0.1",
+		Port:   "27018",
+		User:   "u@1",
+		Pass:   `p@ss/w"ord`,
+		AuthDB: "admin",
+	})
+	if err != nil {
+		t.Fatalf("WriteMongoListScriptFile failed: %v", err)
+	}
+	defer os.Remove(p)
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("expected mode 0600, got %o", info.Mode().Perm())
+		}
+	}
+	raw, _ := os.ReadFile(p)
+	content := string(raw)
+	if !strings.Contains(content, "127.0.0.1:27018") || !strings.Contains(content, "authSource=admin") || !strings.Contains(content, "listDatabases") {
+		t.Errorf("unexpected mongo list script:\n%s", content)
 	}
 }

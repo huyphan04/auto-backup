@@ -315,3 +315,164 @@ func TestRunCycleDispatchesDiscordAndTelegramNotificationsAndIsolatesErrors(t *t
 	}
 	_ = domain.BackupStatusSuccess
 }
+
+func TestRunCycleMultiContainerAndMultiDBPartialFailure(t *testing.T) {
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "bin")
+	backupDir := filepath.Join(dir, "dumps")
+	logPath := filepath.Join(dir, "backup.log")
+	_ = os.MkdirAll(binDir, 0o755)
+	_ = os.MkdirAll(backupDir, 0o755)
+
+	pgOK := writeFakeDumper(t, binDir, "pg_dump_ok", "ok")
+	pgFail := writeFakeDumper(t, binDir, "pg_dump_fail", "fail")
+
+	var discordBody string
+	discordSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var raw map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&raw)
+		b, _ := json.Marshal(raw)
+		discordBody = string(b)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer discordSrv.Close()
+
+	nginxDir := filepath.Join(dir, "nginx")
+	_ = os.MkdirAll(nginxDir, 0o755)
+	_ = os.WriteFile(filepath.Join(nginxDir, "nginx.conf"), []byte("events {}\n"), 0o644)
+
+	sheetEnv := map[string]string{
+		"SERVER_NAME":         "vps-docker-01",
+		"SERVER_IP":           "10.0.0.5",
+		"BACKUP_PROJECT_NAME": "vps-docker",
+		"BACKUP_DIR":          backupDir,
+		"LOG_FILE":            logPath,
+		"SHAREPOINT_ENABLED":  "false",
+		"ONEDRIVE_ENABLED":    "true",
+		// Container 1: 2 DBs (succeeds)
+		"POSTGRES_ENABLED":  "true",
+		"POSTGRES_NAME":     "proj-a",
+		"POSTGRES_HOST":     "127.0.0.1",
+		"POSTGRES_PORT":     "5432",
+		"POSTGRES_DATABASE": "auth, billing",
+		"PG_DUMP_BIN":       pgOK,
+		// Container 2: fails
+		"POSTGRES_2_ENABLED":  "true",
+		"POSTGRES_2_NAME":     "proj-b",
+		"POSTGRES_2_HOST":     "127.0.0.1",
+		"POSTGRES_2_PORT":     "5433",
+		"POSTGRES_2_DATABASE": "app",
+		"POSTGRES_2_DUMP_BIN": pgFail,
+		// Container 3: unlabeled container with DB "app" (succeeds -> project = "app")
+		"POSTGRES_3_ENABLED":  "true",
+		"POSTGRES_3_HOST":     "127.0.0.1",
+		"POSTGRES_3_PORT":     "5434",
+		"POSTGRES_3_DATABASE": "app",
+		// nginx: server-level backup stays in root (subDir = "")
+		"NGINX_ENABLED":       "true",
+		"NGINX_CONFIG_DIR":    nginxDir,
+		"DISCORD_ENABLED":     "true",
+		"DISCORD_WEBHOOK_URL": discordSrv.URL + "/hook",
+	}
+
+	sheetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "env": sheetEnv})
+	}))
+	defer sheetSrv.Close()
+
+	envPath := filepath.Join(dir, ".env")
+	cachePath := filepath.Join(dir, ".env.cache")
+	_ = os.WriteFile(envPath, []byte(fmt.Sprintf(
+		"GSHEET_SYNC_URL=%s\nGSHEET_CLIENT_ID=c1\nGSHEET_SYNC_TOKEN=t1\nGSHEET_WORKSHEET=vps-docker\n",
+		sheetSrv.URL,
+	)), 0o600)
+
+	fixedNow := time.Date(2027, 1, 1, 8, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return fixedNow }
+
+	fakeOD := &recordingUploader{name: "onedrive"}
+	store := envfile.NewStore()
+	syncSvc := usecase.NewSyncService(store, sheets.NewClient())
+	svc := usecase.NewBackupService(
+		store,
+		envfile.NewLogResolver(clock),
+		syncSvc,
+		dumper.All(),
+		[]usecase.Uploader{fakeOD},
+		dumper.NewFSPruner(),
+		[]usecase.Notifier{notifier.NewDiscord()},
+		notifier.NewHostIPResolver(),
+		clock,
+	)
+
+	err := svc.RunCycle(usecase.CycleOptions{EnvFile: envPath, CacheFile: cachePath})
+	if err == nil || !strings.Contains(err.Error(), "postgres[proj-b/app]") {
+		t.Fatalf("expected failure naming postgres[proj-b/app], got: %v", err)
+	}
+
+	entries, _ := os.ReadDir(backupDir)
+	gotFiles := make(map[string]bool)
+	for _, e := range entries {
+		gotFiles[e.Name()] = true
+	}
+	wantFiles := map[string]string{
+		"proj-a_postgres_auth_0800AM_01_01_2027.sql.gz":    "proj-a",
+		"proj-a_postgres_billing_0800AM_01_01_2027.sql.gz": "proj-a",
+		"app_postgres_0800AM_01_01_2027.sql.gz":            "app",
+		"vps-docker_nginx_0800AM_01_01_2027.tar.gz":        "",
+	}
+	for wf := range wantFiles {
+		if !gotFiles[wf] {
+			t.Errorf("expected dump file %s to exist, got: %v", wf, gotFiles)
+		}
+	}
+	if len(gotFiles) != len(wantFiles) {
+		t.Errorf("expected %d dump files, got %d: %v", len(wantFiles), len(gotFiles), gotFiles)
+	}
+
+	if len(fakeOD.uploads) != len(wantFiles) {
+		t.Fatalf("expected %d OneDrive uploads, got %+v", len(wantFiles), fakeOD.uploads)
+	}
+	for _, rec := range fakeOD.uploads {
+		wantSub, ok := wantFiles[rec.fileName]
+		if !ok {
+			t.Errorf("unexpected upload file %q (subDir=%q)", rec.fileName, rec.subDir)
+			continue
+		}
+		if rec.subDir != wantSub {
+			t.Errorf("upload %q: subDir = %q, want %q", rec.fileName, rec.subDir, wantSub)
+		}
+	}
+
+	for _, want := range []string{
+		"proj-a_postgres_auth_0800AM_01_01_2027.sql.gz",
+		"proj-a_postgres_billing_0800AM_01_01_2027.sql.gz",
+		"app_postgres_0800AM_01_01_2027.sql.gz",
+		"vps-docker_nginx_0800AM_01_01_2027.tar.gz",
+		"postgres[proj-b/app]",
+	} {
+		if !strings.Contains(discordBody, want) {
+			t.Errorf("discord notification missing %q: %s", want, discordBody)
+		}
+	}
+}
+
+type uploadRecord struct {
+	fileName string
+	subDir   string
+}
+
+type recordingUploader struct {
+	name    string
+	uploads []uploadRecord
+}
+
+func (u *recordingUploader) Name() string { return u.name }
+
+func (u *recordingUploader) Upload(_ domain.EnvMap, filePath, subDir string, _ usecase.Logger) (string, error) {
+	u.uploads = append(u.uploads, uploadRecord{
+		fileName: filepath.Base(filePath),
+		subDir:   subDir,
+	})
+	return "uploaded", nil
+}
