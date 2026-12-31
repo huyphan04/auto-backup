@@ -11,24 +11,20 @@ import (
 
 type BackupOptions struct {
 	EnvFile      string
-	CacheFile    string
 	SourceFilter []string
 }
 
 type CycleOptions struct {
-	EnvFile   string
-	CacheFile string
+	EnvFile string
 }
 
 type BackupResult struct {
-	DumpFiles   []string
-	IgnoredKeys []string
+	DumpFiles []string
 }
 
 type BackupService struct {
 	store     EnvStore
 	logRes    LoggerResolver
-	syncSvc   *SyncService
 	dumpers   map[string]Dumper
 	uploaders map[string]Uploader
 	pruner    RetentionPruner
@@ -40,7 +36,6 @@ type BackupService struct {
 func NewBackupService(
 	store EnvStore,
 	logRes LoggerResolver,
-	syncSvc *SyncService,
 	dumpers []Dumper,
 	uploaders []Uploader,
 	pruner RetentionPruner,
@@ -62,7 +57,6 @@ func NewBackupService(
 	return &BackupService{
 		store:     store,
 		logRes:    logRes,
-		syncSvc:   syncSvc,
 		dumpers:   dMap,
 		uploaders: uMap,
 		pruner:    pruner,
@@ -79,18 +73,6 @@ func (b *BackupService) resolveServerIP(env domain.EnvMap) string {
 		}
 	}
 	return domain.FirstNonEmpty(env.Get("SERVER_IP"), "unknown")
-}
-
-func mergeRuntimeEnv(baseEnv, cacheEnv domain.EnvMap) (domain.EnvMap, []string) {
-	safeCache, pathWarnings := domain.SanitizeRemoteCachePaths(cacheEnv)
-	env := domain.MergeEnv(baseEnv, safeCache)
-	// Local host-path overrides in .env / process env always win over remote sheet paths.
-	for _, hostKey := range []string{"BACKUP_DIR", "LOG_FILE", "NGINX_CONFIG_DIR"} {
-		if v := strings.TrimSpace(baseEnv.Get(hostKey)); v != "" {
-			env[hostKey] = v
-		}
-	}
-	return env, pathWarnings
 }
 
 func redactSlice(items []string, secrets []string) []string {
@@ -151,36 +133,12 @@ func (b *BackupService) dispatchNotifications(env domain.EnvMap, report domain.B
 	}
 }
 
-func (b *BackupService) loadBootstrapEnv(envFile string) (domain.EnvMap, []string) {
-	rawLocal, err := b.store.Read(envFile)
+func (b *BackupService) loadLocalEnv(envFile string) domain.EnvMap {
+	localEnv, err := b.store.Read(envFile)
 	if err != nil {
-		rawLocal = nil
+		localEnv = nil
 	}
-	allowedLocal, ignored := domain.FilterLocalBootstrap(rawLocal)
-	return domain.MergeEnv(b.store.ProcessEnv(), allowedLocal), ignored
-}
-
-func (b *BackupService) requireSheetURL(env domain.EnvMap, ignored []string) error {
-	if strings.TrimSpace(env.Get("GSHEET_SYNC_URL")) != "" {
-		return nil
-	}
-	return &MissingSheetURLError{IgnoredKeys: ignored}
-}
-
-// MissingSheetURLError allows the CLI layer to print ignored-key warnings to stderr
-// without the usecase writing directly to os.Stderr.
-type MissingSheetURLError struct {
-	IgnoredKeys []string
-}
-
-func (e *MissingSheetURLError) Error() string {
-	return "GSHEET_SYNC_URL is required: database credentials must come from the Google Sheet"
-}
-
-func logIgnoredLocalKeys(log Logger, ignored []string) {
-	for _, k := range ignored {
-		log.Log("run", fmt.Sprintf("WARNING: key %s in .env is ignored, declare it in the Google Sheet", k))
-	}
+	return domain.MergeEnv(b.store.ProcessEnv(), localEnv)
 }
 
 func (b *BackupService) newDumpRequest(env domain.EnvMap) domain.DumpRequest {
@@ -198,19 +156,10 @@ func (b *BackupService) pruneCutoff(env domain.EnvMap) time.Time {
 }
 
 func (b *BackupService) BackupOnly(opts BackupOptions) (*BackupResult, error) {
-	baseEnv, ignored := b.loadBootstrapEnv(opts.EnvFile)
-	if err := b.requireSheetURL(baseEnv, ignored); err != nil {
-		return nil, err
-	}
-
-	cacheEnv, _ := b.store.Read(opts.CacheFile)
-	env, pathWarnings := mergeRuntimeEnv(baseEnv, cacheEnv)
+	env := b.loadLocalEnv(opts.EnvFile)
+	secrets := domain.CollectSecrets(env)
 
 	log, logWarning := b.logRes.Resolve(env)
-	logIgnoredLocalKeys(log, ignored)
-	for _, w := range pathWarnings {
-		log.Log("run", "WARNING: "+w)
-	}
 	if logWarning != "" {
 		log.Log("run", "WARNING: "+logWarning)
 	}
@@ -224,7 +173,7 @@ func (b *BackupService) BackupOnly(opts BackupOptions) (*BackupResult, error) {
 	}
 
 	req := b.newDumpRequest(env)
-	res := &BackupResult{IgnoredKeys: ignored}
+	res := &BackupResult{}
 	var failures []string
 
 	for _, name := range sourceNames {
@@ -239,7 +188,7 @@ func (b *BackupService) BackupOnly(opts BackupOptions) (*BackupResult, error) {
 				target = name
 			}
 			if out.Err != nil {
-				failures = append(failures, fmt.Sprintf("%s: %v", target, out.Err))
+				failures = append(failures, fmt.Sprintf("%s: %s", target, domain.RedactSecrets(out.Err.Error(), secrets)))
 				continue
 			}
 			res.DumpFiles = append(res.DumpFiles, out.FilePath)
@@ -256,46 +205,13 @@ func (b *BackupService) BackupOnly(opts BackupOptions) (*BackupResult, error) {
 func (b *BackupService) RunCycle(opts CycleOptions) error {
 	startedAt := b.clock()
 
-	baseEnv, ignored := b.loadBootstrapEnv(opts.EnvFile)
-	if err := b.requireSheetURL(baseEnv, ignored); err != nil {
-		return err
-	}
-
-	var syncWarning string
-	_, err := b.syncSvc.Sync(SyncOptions{
-		EnvFile:   opts.EnvFile,
-		CacheFile: opts.CacheFile,
-		Quiet:     true,
-	})
-	if err != nil {
-		if b.store.Exists(opts.CacheFile) {
-			syncWarning = fmt.Sprintf("Google Sheet sync failed; falling back to existing cache %s", opts.CacheFile)
-		} else {
-			syncErr := fmt.Errorf("Google Sheet sync failed and no cache file exists at %s: %w", opts.CacheFile, err)
-			log, _ := b.logRes.Resolve(baseEnv)
-			baseName := domain.ResolveBaseName(baseEnv)
-			b.dispatchNotifications(baseEnv, b.buildReport(baseEnv, baseName, startedAt, nil, nil, nil, []string{syncErr.Error()}), log)
-			return syncErr
-		}
-	}
-
-	cacheEnv, _ := b.store.Read(opts.CacheFile)
-	env, pathWarnings := mergeRuntimeEnv(baseEnv, cacheEnv)
+	env := b.loadLocalEnv(opts.EnvFile)
 	secrets := domain.CollectSecrets(env)
 
 	log, logWarning := b.logRes.Resolve(env)
 	log.Log("run", "=== Backup cycle started ===")
-	logIgnoredLocalKeys(log, ignored)
 
 	var warnings []string
-	for _, w := range pathWarnings {
-		log.Log("run", "WARNING: "+w)
-		warnings = append(warnings, w)
-	}
-	if syncWarning != "" {
-		log.Log("run", "WARNING: "+syncWarning)
-		warnings = append(warnings, syncWarning)
-	}
 	if logWarning != "" {
 		log.Log("run", "WARNING: "+logWarning)
 	}
@@ -362,7 +278,7 @@ func (b *BackupService) RunCycle(opts CycleOptions) error {
 					failures = append(failures, fmt.Sprintf("%s (SharePoint upload): uploader not registered", target))
 				} else if _, err := up.Upload(env, dumpFile, out.Project, log); err != nil {
 					log.Log("run", fmt.Sprintf("ERROR: upload failed for %s (file kept locally for the next retry)", dumpFile))
-					failures = append(failures, fmt.Sprintf("%s (SharePoint upload): %v", target, err))
+					failures = append(failures, fmt.Sprintf("%s (SharePoint upload): %s", target, domain.RedactSecrets(err.Error(), secrets)))
 				} else {
 					log.Log("run", fmt.Sprintf("Upload succeeded for %s", dumpFile))
 					spUploaded = true
@@ -376,7 +292,7 @@ func (b *BackupService) RunCycle(opts CycleOptions) error {
 				if up, ok := b.uploaders["onedrive"]; ok {
 					if _, err := up.Upload(env, dumpFile, out.Project, log); err != nil {
 						log.Log("run", fmt.Sprintf("WARNING: OneDrive upload failed for %s (kept locally)", dumpFile))
-						warnings = append(warnings, fmt.Sprintf("%s (OneDrive upload): %v", target, err))
+						warnings = append(warnings, fmt.Sprintf("%s (OneDrive upload): %s", target, domain.RedactSecrets(err.Error(), secrets)))
 					} else {
 						log.Log("run", fmt.Sprintf("OneDrive upload succeeded for %s", dumpFile))
 						odUploaded = true
@@ -413,10 +329,8 @@ func (b *BackupService) RunCycle(opts CycleOptions) error {
 	return nil
 }
 
-func (b *BackupService) TestNotify(envFile, cacheFile string) ([]string, error) {
-	baseEnv, _ := b.loadBootstrapEnv(envFile)
-	cacheEnv, _ := b.store.Read(cacheFile)
-	env := domain.MergeEnv(baseEnv, cacheEnv)
+func (b *BackupService) TestNotify(envFile string) ([]string, error) {
+	env := b.loadLocalEnv(envFile)
 
 	var enabled []Notifier
 	for _, n := range b.notifiers {
@@ -425,7 +339,7 @@ func (b *BackupService) TestNotify(envFile, cacheFile string) ([]string, error) 
 		}
 	}
 	if len(enabled) == 0 {
-		return nil, fmt.Errorf("no notification channel enabled (enable DISCORD_ENABLED or TELEGRAM_ENABLED in Google Sheet and run sync)")
+		return nil, fmt.Errorf("no notification channel enabled (enable DISCORD_ENABLED or TELEGRAM_ENABLED in .env)")
 	}
 
 	now := b.clock()
@@ -460,16 +374,13 @@ func (b *BackupService) TestNotify(envFile, cacheFile string) ([]string, error) 
 	return sent, nil
 }
 
-func (b *BackupService) Upload(target, envFile, cacheFile, filePath string) (string, error) {
+func (b *BackupService) Upload(target, envFile, filePath string) (string, error) {
 	uploader, ok := b.uploaders[target]
 	if !ok {
 		return "", fmt.Errorf("unknown upload target: %s", target)
 	}
 	localEnv, _ := b.store.Read(envFile)
-	cacheEnv, _ := b.store.Read(cacheFile)
-	// Precedence matches original loadEnvDefaults(cache) then loadEnvDefaults(env):
-	// process env > .env.cache > .env.
-	env := domain.MergeEnv(localEnv, cacheEnv, b.store.ProcessEnv())
+	env := domain.MergeEnv(localEnv, b.store.ProcessEnv())
 	log, _ := b.logRes.Resolve(env)
 	return uploader.Upload(env, filePath, "", log)
 }

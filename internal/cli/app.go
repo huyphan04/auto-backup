@@ -1,7 +1,6 @@
 package cli
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -10,23 +9,20 @@ import (
 )
 
 type App struct {
-	Sync             *usecase.SyncService
-	Backup           *usecase.BackupService
-	System           usecase.SystemInstaller
-	DefaultEnvPath   string
-	DefaultCachePath string
-	Stdin            io.Reader
-	Stdout           io.Writer
-	Stderr           io.Writer
+	Backup         *usecase.BackupService
+	System         usecase.SystemInstaller
+	DefaultEnvPath string
+	Stdin          io.Reader
+	Stdout         io.Writer
+	Stderr         io.Writer
 }
 
 func (a *App) PrintUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage: auto-backup <command> [options]
 
 Commands:
-  run                Run one full backup cycle (sync -> dump enabled sources -> SharePoint -> OneDrive)
+  run                Run one full backup cycle (dump enabled sources -> SharePoint -> OneDrive)
   backup             Dump enabled sources (use --source NAME to filter) and prune old local dumps
-  sync               Sync configuration from Google Sheet into .env.cache
   upload-sharepoint  Upload a file to SharePoint via Microsoft Graph
   upload-onedrive    Upload a file to OneDrive via Microsoft Graph
   test-notify        Send a test notification to enabled Discord / Telegram channels
@@ -52,8 +48,6 @@ func (a *App) Run(args []string) int {
 		err = a.cmdRun(rest)
 	case "backup":
 		err = a.cmdBackup(rest)
-	case "sync":
-		err = a.cmdSync(rest)
 	case "upload-sharepoint":
 		err = a.cmdUpload("sharepoint", "upload-sharepoint", rest)
 	case "upload-onedrive":
@@ -74,12 +68,6 @@ func (a *App) Run(args []string) int {
 	}
 
 	if err != nil {
-		var missingSheet *usecase.MissingSheetURLError
-		if errors.As(err, &missingSheet) {
-			for _, k := range missingSheet.IgnoredKeys {
-				fmt.Fprintf(a.Stderr, "WARNING: key %s in .env is ignored, declare it in the Google Sheet\n", k)
-			}
-		}
 		fmt.Fprintf(a.Stderr, "Error: %v\n", err)
 		return 1
 	}

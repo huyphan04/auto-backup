@@ -25,8 +25,7 @@ func (s *stringSliceFlag) Set(val string) error {
 
 func (a *App) cmdRun(_ []string) error {
 	return a.Backup.RunCycle(usecase.CycleOptions{
-		EnvFile:   a.DefaultEnvPath,
-		CacheFile: a.DefaultCachePath,
+		EnvFile: a.DefaultEnvPath,
 	})
 }
 
@@ -41,7 +40,6 @@ func (a *App) cmdBackup(args []string) error {
 
 	res, err := a.Backup.BackupOnly(usecase.BackupOptions{
 		EnvFile:      a.DefaultEnvPath,
-		CacheFile:    a.DefaultCachePath,
 		SourceFilter: sources,
 	})
 	if res != nil {
@@ -56,7 +54,7 @@ func (a *App) cmdUpload(target, cmdName string, args []string) error {
 	if len(args) != 1 {
 		return fmt.Errorf("usage: auto-backup %s <path-to-file>", cmdName)
 	}
-	webURL, err := a.Backup.Upload(target, a.DefaultEnvPath, a.DefaultCachePath, args[0])
+	webURL, err := a.Backup.Upload(target, a.DefaultEnvPath, args[0])
 	if err != nil {
 		return err
 	}
@@ -65,7 +63,7 @@ func (a *App) cmdUpload(target, cmdName string, args []string) error {
 }
 
 func (a *App) cmdTestNotify(_ []string) error {
-	sent, err := a.Backup.TestNotify(a.DefaultEnvPath, a.DefaultCachePath)
+	sent, err := a.Backup.TestNotify(a.DefaultEnvPath)
 	if len(sent) > 0 {
 		fmt.Fprintf(a.Stdout, "Test notification sent to: %s\n", strings.Join(sent, ", "))
 	}

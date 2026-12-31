@@ -24,11 +24,6 @@ type EnvStore interface {
 	ProcessEnv() domain.EnvMap
 }
 
-type SheetClient interface {
-	ListProjects(url, clientID, token string) ([]string, error)
-	GetProjectEnv(url, clientID, token, worksheet string) (map[string]any, error)
-}
-
 type DumpOutput struct {
 	Target   string
 	Project  string

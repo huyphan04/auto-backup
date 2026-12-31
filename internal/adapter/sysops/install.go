@@ -251,13 +251,6 @@ func (s *SystemdInstaller) Install(dryRun bool, out io.Writer) error {
 	if err := chownByUser(targetEnv, domain.DefaultUser); err != nil {
 		return err
 	}
-	for _, cacheFile := range []string{".env.cache", ".env.cache.bak"} {
-		p := filepath.Join(domain.DefaultInstallDir, cacheFile)
-		if _, err := os.Stat(p); err == nil {
-			_ = chownByUser(p, domain.DefaultUser)
-			_ = os.Chmod(p, 0o600)
-		}
-	}
 
 	// Step 5: install manifest (root-owned, read-only for non-root).
 	fmt.Fprintln(out, ">> Writing install manifest...")
@@ -301,7 +294,6 @@ func (s *SystemdInstaller) Install(dryRun bool, out io.Writer) error {
 	fmt.Fprintf(out, "   Check timer status : systemctl status %s.timer\n", domain.DefaultUnitName)
 	fmt.Fprintf(out, "   Check next run time: systemctl list-timers %s.timer\n", domain.DefaultUnitName)
 	fmt.Fprintf(out, "   Test run manually  : sudo -u %s %s run\n", domain.DefaultUser, targetBin)
-	fmt.Fprintf(out, "   Check GSheet sync  : sudo -u %s %s sync --dry-run\n", domain.DefaultUser, targetBin)
 	fmt.Fprintf(out, "   Watch logs         : tail -f %s\n", domain.DefaultLogFile)
 	fmt.Fprintf(out, "   Uninstall          : sudo %s uninstall         (keep data)\n", targetBin)
 	fmt.Fprintf(out, "                        sudo %s uninstall --purge (remove everything)\n", targetBin)

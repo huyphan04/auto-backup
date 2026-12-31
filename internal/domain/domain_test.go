@@ -116,23 +116,6 @@ func TestRenderUnitNoLeftoverPlaceholders(t *testing.T) {
 	}
 }
 
-func TestComputeDiffAndValidate(t *testing.T) {
-	diff := ComputeDiff(
-		EnvMap{"A": "1", "B": "2", "C": "3"},
-		EnvMap{"B": "20", "C": "3", "D": "4"},
-	)
-	if strings.Join(diff.Added, ",") != "D" || strings.Join(diff.Updated, ",") != "B" || strings.Join(diff.Removed, ",") != "A" {
-		t.Errorf("unexpected diff: %+v", diff)
-	}
-
-	if _, err := ValidateEnvEntries(map[string]any{"BAD-KEY": "1"}); err == nil {
-		t.Error("expected error for invalid key")
-	}
-	if _, err := ValidateEnvEntries(map[string]any{"GOOD_KEY": "a\nb"}); err == nil {
-		t.Error("expected error for newline in value")
-	}
-}
-
 func TestBackupFileName(t *testing.T) {
 	ts := "0800AM_30_12_2026"
 	cases := []struct {
@@ -162,30 +145,6 @@ func TestPostgresEnabledDefault(t *testing.T) {
 	}
 	if !PostgresEnabled(EnvMap{"POSTGRES_ENABLED": "true"}) {
 		t.Fatal("expected postgres enabled when POSTGRES_ENABLED=true")
-	}
-}
-
-func TestFilterLocalBootstrapIgnoresSheetOnlyKeys(t *testing.T) {
-	raw := EnvMap{
-		"GSHEET_SYNC_URL":     "https://sheet.example/exec",
-		"MYSQL_PASS":          "local-wrong",
-		"POSTGRES_HOST":       "10.0.0.1",
-		"MONGO_URI":           "mongodb://bad",
-		"NGINX_ENABLED":       "true",
-		"BACKUP_PROJECT_NAME": "localproj",
-	}
-	allowed, ignored := FilterLocalBootstrap(raw)
-	if allowed.Get("GSHEET_SYNC_URL") != "https://sheet.example/exec" {
-		t.Error("expected GSHEET_SYNC_URL to be allowed")
-	}
-	for _, k := range []string{"MYSQL_PASS", "POSTGRES_HOST", "MONGO_URI", "NGINX_ENABLED", "BACKUP_PROJECT_NAME"} {
-		if _, ok := allowed[k]; ok {
-			t.Errorf("expected sheet-only key %s to be ignored", k)
-		}
-	}
-	want := "BACKUP_PROJECT_NAME,MONGO_URI,MYSQL_PASS,NGINX_ENABLED,POSTGRES_HOST"
-	if strings.Join(ignored, ",") != want {
-		t.Errorf("ignored = %v, want %s", ignored, want)
 	}
 }
 
@@ -358,38 +317,14 @@ func TestSecurityValidatorsAndRedaction(t *testing.T) {
 		t.Errorf("expected '--' separator before db name in BuildMySQLArgs, got %v", args)
 	}
 
-	// Remote cache path confinement
-	cleaned, warns := SanitizeRemoteCachePaths(EnvMap{
-		"NGINX_CONFIG_DIR": "/opt/auto-backup",
-		"BACKUP_DIR":       "/etc",
-		"LOG_FILE":         "/etc/shadow",
-		"POSTGRES_HOST":    "127.0.0.1",
-	})
-	if len(warns) != 3 {
-		t.Errorf("expected 3 path warnings, got %v", warns)
-	}
-	for _, k := range []string{"NGINX_CONFIG_DIR", "BACKUP_DIR", "LOG_FILE"} {
-		if _, ok := cleaned[k]; ok {
-			t.Errorf("expected unsafe remote %s to be stripped", k)
-		}
-	}
-	safeCleaned, safeWarns := SanitizeRemoteCachePaths(EnvMap{
-		"NGINX_CONFIG_DIR": "/etc/nginx",
-		"BACKUP_DIR":       "/opt/auto-backup/dumps",
-		"LOG_FILE":         "/var/log/auto-backup.log",
-	})
-	if len(safeWarns) != 0 || safeCleaned["NGINX_CONFIG_DIR"] != "/etc/nginx" {
-		t.Errorf("expected safe default paths preserved, got warns=%v cleaned=%v", safeWarns, safeCleaned)
-	}
-
 	// Secret collection & redaction
 	secrets := CollectSecrets(EnvMap{
-		"MONGO_URI":       "mongodb://u:supersecret@127.0.0.1:27017",
-		"GSHEET_SYNC_URL": "https://script.google.com/macros/s/SECRET_DEPLOY/exec",
-		"POSTGRES_HOST":   "127.0.0.1",
+		"MONGO_URI":     "mongodb://u:supersecret@127.0.0.1:27017",
+		"POSTGRES_PASS": "pg_secret_123",
+		"POSTGRES_HOST": "127.0.0.1",
 	})
-	redacted := RedactSecrets("failed connecting to mongodb://u:supersecret@127.0.0.1:27017 and https://script.google.com/macros/s/SECRET_DEPLOY/exec", secrets)
-	if strings.Contains(redacted, "supersecret") || strings.Contains(redacted, "SECRET_DEPLOY") {
+	redacted := RedactSecrets("failed connecting to mongodb://u:supersecret@127.0.0.1:27017 with pg_secret_123", secrets)
+	if strings.Contains(redacted, "supersecret") || strings.Contains(redacted, "pg_secret_123") {
 		t.Errorf("secrets leaked after RedactSecrets: %q", redacted)
 	}
 }
